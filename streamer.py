@@ -1,0 +1,600 @@
+import os
+import re
+import json
+import logging
+import mimetypes
+import subprocess
+import threading
+import time
+import shutil
+import tempfile
+from functools import lru_cache
+from flask import Response, request, send_file
+from config import THUMBNAILS_DIR, CACHE_DIR
+
+logger = logging.getLogger(__name__)
+
+def sanitize_id(val):
+    """Sanitize ID/filename token to prevent path traversal."""
+    return re.sub(r'[^a-zA-Z0-9_-]', '', str(val or ''))
+
+# Use local fast SSD temporary directory for HLS segments & preview frames
+HLS_CACHE_DIR = os.path.join(tempfile.gettempdir(), "japan_hub_hls")
+PREVIEW_CACHE_DIR = os.path.join(HLS_CACHE_DIR, "previews")
+SUBTITLE_CACHE_DIR = os.path.join(CACHE_DIR, "subtitles")
+os.makedirs(HLS_CACHE_DIR, exist_ok=True)
+os.makedirs(PREVIEW_CACHE_DIR, exist_ok=True)
+os.makedirs(SUBTITLE_CACHE_DIR, exist_ok=True)
+
+# Limit concurrent FFmpeg jobs to prevent CPU/NAS saturation
+thumb_semaphore = threading.Semaphore(2)
+preview_semaphore = threading.Semaphore(3)
+
+FALLBACK_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="480" height="270" viewBox="0 0 480 270">
+<rect width="480" height="270" fill="#13151f"/>
+<circle cx="240" cy="120" r="28" fill="#1e2231"/>
+<polygon points="233,108 233,132 253,120" fill="#64748b"/>
+<text x="240" y="175" text-anchor="middle" fill="#475569" font-family="sans-serif" font-size="13" font-weight="600">NO PREVIEW AVAILABLE</text>
+</svg>"""
+
+def get_mime_type(file_path):
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext == '.mp4':
+        return 'video/mp4'
+    elif ext == '.mkv':
+        return 'video/x-matroska'
+    elif ext == '.ts':
+        return 'video/mp2t'
+    elif ext == '.webm':
+        return 'video/webm'
+    mime, _ = mimetypes.guess_type(file_path)
+    return mime or 'video/mp4'
+
+def probe_video_duration(file_path):
+    """Fast ffprobe duration lookup in seconds."""
+    if not file_path or not os.path.exists(file_path):
+        return 0.0
+    try:
+        cmd = [
+            'ffprobe', '-v', 'error',
+            '-show_entries', 'format=duration',
+            '-of', 'default=noprint_wrappers=1:nokey=1',
+            file_path
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        val = float((res.stdout or '').strip())
+        return val if val > 0 else 0.0
+    except Exception:
+        return 0.0
+
+def stream_video_range(file_path):
+    """
+    HTTP 206 Partial Content video streaming for smooth seeking.
+    Ensures strict CORS and Byte-Range conformance for mobile and desktop browsers.
+    """
+    if not os.path.exists(file_path):
+        return Response("File not found", status=404)
+        
+    file_size = os.path.getsize(file_path)
+    mime_type = get_mime_type(file_path)
+    
+    range_header = request.headers.get('Range', None)
+    if not range_header:
+        response = send_file(file_path, mimetype=mime_type, conditional=True)
+        response.headers['Accept-Ranges'] = 'bytes'
+        response.headers['Access-Control-Allow-Origin'] = '*'
+        response.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
+        response.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
+        response.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
+        return response
+        
+    match = re.search(r'bytes=(\d+)-(\d*)', range_header)
+    if not match:
+        response = send_file(file_path, mimetype=mime_type, conditional=True)
+        response.headers['Accept-Ranges'] = 'bytes'
+        response.headers['Access-Control-Allow-Origin'] = '*'
+        response.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
+        response.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
+        response.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
+        return response
+        
+    start = int(match.group(1))
+    end = int(match.group(2)) if match.group(2) else file_size - 1
+    if end < start:
+        end = file_size - 1
+
+    if start >= file_size or start < 0:
+        return Response("Requested range not satisfiable", status=416, headers={
+            'Content-Range': f'bytes */{file_size}',
+            'Access-Control-Allow-Origin': '*'
+        })
+        
+    chunk_size = 8 * 1024 * 1024
+    if end - start + 1 > chunk_size:
+        end = start + chunk_size - 1
+    if end >= file_size:
+        end = file_size - 1
+        
+    content_length = end - start + 1
+    
+    # Ultra-fast path for initial player probes (e.g. bytes=0-1 from Safari / Chrome)
+    if content_length <= 4096:
+        with open(file_path, 'rb') as f:
+            f.seek(start)
+            data = f.read(content_length)
+        resp = Response(data, status=206, mimetype=mime_type)
+        resp.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
+        resp.headers['Accept-Ranges'] = 'bytes'
+        resp.headers['Content-Length'] = str(len(data))
+        resp.headers['Cache-Control'] = 'public, max-age=3600'
+        resp.headers['Access-Control-Allow-Origin'] = '*'
+        resp.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
+        resp.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
+        resp.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
+        resp.headers['X-Content-Type-Options'] = 'nosniff'
+        return resp
+
+    def generate():
+        with open(file_path, 'rb') as f:
+            f.seek(start)
+            bytes_left = content_length
+            buf_size = 1024 * 1024  # 1MB buffer chunk for ultra-fast NAS throughput
+            while bytes_left > 0:
+                read_amount = min(buf_size, bytes_left)
+                data = f.read(read_amount)
+                if not data:
+                    break
+                bytes_left -= len(data)
+                yield data
+                
+    response = Response(generate(), status=206, mimetype=mime_type)
+    response.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
+    response.headers['Accept-Ranges'] = 'bytes'
+    response.headers['Content-Length'] = str(content_length)
+    response.headers['Cache-Control'] = 'public, max-age=3600'
+    response.headers['Access-Control-Allow-Origin'] = '*'
+    response.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
+    response.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
+    response.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    return response
+
+class HLSStreamManager:
+    """
+    Manages real-time on-the-fly HLS (HTTP Live Streaming) generation for MKV/TS/WMV files.
+    Supports instant time-offset seeking (-ss), atomic segment writing (temp_file),
+    and automatic video transcoding for legacy WMV codecs.
+    """
+    def __init__(self):
+        self.sessions = {} # movie_id: { "proc": proc, "last_active": time, "dir": str, "start_sec": int }
+        self.lock = threading.Lock()
+
+    def get_or_start_hls(self, movie_id, file_path, start_sec=0):
+        safe_id = sanitize_id(movie_id)
+        if not safe_id:
+            return None, None
+        start_sec = max(0, int(float(start_sec or 0)))
+        movie_hls_dir = os.path.join(HLS_CACHE_DIR, safe_id)
+        m3u8_path = os.path.join(movie_hls_dir, "master.m3u8")
+        first_seg = os.path.join(movie_hls_dir, "seg-0.ts")
+        proc = None
+
+        with self.lock:
+            now = time.time()
+            session = self.sessions.get(safe_id)
+            if session:
+                proc_alive = session["proc"].poll() is None
+                same_start = abs(session.get("start_sec", 0) - start_sec) <= 2
+                if same_start and (os.path.exists(first_seg) or proc_alive):
+                    session["last_active"] = now
+                    proc = session["proc"]
+                else:
+                    try:
+                        session["proc"].kill()
+                        session["proc"].wait(timeout=2)
+                    except Exception:
+                        pass
+                    self.sessions.pop(safe_id, None)
+
+            if proc is None:
+                self._cleanup_stale()
+                if os.path.exists(movie_hls_dir):
+                    try:
+                        shutil.rmtree(movie_hls_dir)
+                    except Exception:
+                        pass
+                os.makedirs(movie_hls_dir, exist_ok=True)
+
+                ext = os.path.splitext(file_path)[1].lower()
+                is_wmv = (ext == '.wmv')
+
+                cmd = ['ffmpeg', '-y']
+                if start_sec > 0:
+                    cmd.extend(['-ss', str(start_sec)])
+                cmd.extend([
+                    '-i', file_path,
+                    '-map', '0:v:0',
+                    '-map', '0:a:0?'
+                ])
+
+                if is_wmv:
+                    cmd.extend([
+                        '-c:v', 'libx264',
+                        '-preset', 'ultrafast',
+                        '-crf', '23',
+                        '-pix_fmt', 'yuv420p'
+                    ])
+                else:
+                    cmd.extend(['-c:v', 'copy'])
+
+                cmd.extend([
+                    '-c:a', 'aac',
+                    '-b:a', '192k',
+                    '-ac', '2',
+                    '-hls_time', '4',
+                    '-hls_list_size', '0',
+                    '-hls_flags', 'temp_file',
+                    '-hls_segment_filename', os.path.join(movie_hls_dir, 'seg-%d.ts'),
+                    '-f', 'hls',
+                    m3u8_path
+                ])
+
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.sessions[safe_id] = {
+                    "proc": proc,
+                    "last_active": now,
+                    "dir": movie_hls_dir,
+                    "start_sec": start_sec
+                }
+
+        # Poll for playlist/first segment OUTSIDE self.lock so other requests don't block
+        t0 = time.time()
+        while time.time() - t0 < 9.0:
+            if os.path.exists(m3u8_path) and os.path.exists(first_seg):
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.08)
+
+        return m3u8_path, movie_hls_dir
+
+    def wait_for_segment(self, movie_id, segment_name, timeout=8.0):
+        safe_id = sanitize_id(movie_id)
+        safe_seg = os.path.basename(str(segment_name or ''))
+        if not safe_id or not safe_seg or not re.match(r'^[a-zA-Z0-9_.-]+$', safe_seg):
+            return None
+        self.touch(safe_id)
+        movie_hls_dir = os.path.join(HLS_CACHE_DIR, safe_id)
+        seg_path = os.path.join(movie_hls_dir, safe_seg)
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if os.path.exists(seg_path) and os.path.getsize(seg_path) > 0:
+                return seg_path
+            with self.lock:
+                s = self.sessions.get(safe_id)
+                if not s or s["proc"].poll() is not None:
+                    break
+            time.sleep(0.06)
+        return seg_path if os.path.exists(seg_path) else None
+
+    def touch(self, movie_id):
+        safe_id = sanitize_id(movie_id)
+        with self.lock:
+            if safe_id in self.sessions:
+                self.sessions[safe_id]["last_active"] = time.time()
+
+    def stop_session(self, movie_id):
+        safe_id = sanitize_id(movie_id)
+        with self.lock:
+            s = self.sessions.pop(safe_id, None)
+            if s:
+                try:
+                    s["proc"].kill()
+                    s["proc"].wait(timeout=2)
+                except Exception:
+                    pass
+                try:
+                    shutil.rmtree(s["dir"])
+                except Exception:
+                    pass
+
+    def _cleanup_stale(self):
+        now = time.time()
+        to_del = []
+        for mid, s in self.sessions.items():
+            if now - s["last_active"] > 1800: # 30 mins idle
+                try:
+                    s["proc"].kill()
+                    s["proc"].wait(timeout=2)
+                except Exception:
+                    pass
+                try:
+                    shutil.rmtree(s["dir"])
+                except Exception:
+                    pass
+                to_del.append(mid)
+        for mid in to_del:
+            del self.sessions[mid]
+
+hls_manager = HLSStreamManager()
+
+def stream_remux_mp4(file_path, start_time="00:00:00"):
+    """
+    On-the-fly fast remuxing into fragmented MP4 for Safari / iOS / MKV audio fix.
+    """
+    if not os.path.exists(file_path):
+        return Response("File not found", status=404)
+    ext = os.path.splitext(file_path)[1].lower()
+    vcodec = ['libx264', '-preset', 'ultrafast', '-crf', '23'] if ext == '.wmv' else ['copy']
+    cmd = [
+        'ffmpeg',
+        '-ss', str(start_time),
+        '-i', file_path,
+        '-map', '0:v:0',
+        '-map', '0:a:0?',
+        '-c:v', *vcodec,
+        '-c:a', 'aac',
+        '-b:a', '192k',
+        '-ac', '2',
+        '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+        '-f', 'mp4',
+        'pipe:1'
+    ]
+    
+    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    
+    def generate():
+        try:
+            while True:
+                chunk = process.stdout.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            try:
+                if process.stdout:
+                    process.stdout.close()
+            except Exception:
+                pass
+            try:
+                process.kill()
+                process.wait(timeout=2)
+            except Exception:
+                pass
+            
+    return Response(generate(), mimetype='video/mp4')
+
+def extract_preview_frame(movie_id, file_path, timestamp_sec):
+    """
+    Fast keyframe thumbnail extraction for YouTube-style timeline hover scrub preview.
+    Uses 5-second buckets and local SSD cache for instant repeat hovers.
+    """
+    if not file_path or not os.path.exists(file_path):
+        return None
+    bucket = max(0, (int(float(timestamp_sec or 0)) // 5) * 5)
+    cached_preview = os.path.join(PREVIEW_CACHE_DIR, f"{movie_id}_{bucket}.jpg")
+    if os.path.exists(cached_preview) and os.path.getsize(cached_preview) > 200:
+        return cached_preview
+
+    acquired = preview_semaphore.acquire(timeout=2.5)
+    if not acquired:
+        return None
+    try:
+        if os.path.exists(cached_preview) and os.path.getsize(cached_preview) > 200:
+            return cached_preview
+        cmd = [
+            'ffmpeg',
+            '-ss', str(bucket),
+            '-i', file_path,
+            '-map', '0:v:0',
+            '-frames:v', '1',
+            '-vf', 'scale=240:-1',
+            '-q:v', '5',
+            '-y', cached_preview
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=5)
+        if os.path.exists(cached_preview) and os.path.getsize(cached_preview) > 200:
+            return cached_preview
+    except Exception:
+        pass
+    finally:
+        preview_semaphore.release()
+    return None
+
+def serve_cached_image(img_path, mimetype, max_age=3600):
+    """Serve image with ETag validation so updated posters reflect immediately."""
+    stat = os.stat(img_path)
+    etag = f'"{int(stat.st_mtime)}-{stat.st_size}"'
+    client_etag = request.headers.get('If-None-Match')
+    if client_etag == etag:
+        resp = Response(status=304)
+        resp.headers['ETag'] = etag
+        resp.headers['Cache-Control'] = f'public, max-age={max_age}'
+        return resp
+
+    resp = send_file(img_path, mimetype=mimetype)
+    resp.headers['Cache-Control'] = f'public, max-age={max_age}'
+    resp.headers['ETag'] = etag
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    return resp
+
+def get_or_generate_thumbnail(movie_id, file_path, poster_path=None):
+    """
+    Return existing cover image or generate thumbnail from video with ffmpeg.
+    Throttled by semaphore to prevent overloading NAS/CPU when many cards load simultaneously.
+    """
+    if poster_path and os.path.exists(poster_path):
+        ext = os.path.splitext(poster_path)[1].lower()
+        mime = 'image/jpeg' if ext in ['.jpg', '.jpeg'] else ('image/webp' if ext == '.webp' else 'image/png')
+        return serve_cached_image(poster_path, mime)
+        
+    safe_id = sanitize_id(movie_id)
+    cached_thumb = os.path.join(THUMBNAILS_DIR, f"{safe_id}.jpg")
+    if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 1000:
+        return serve_cached_image(cached_thumb, 'image/jpeg')
+        
+    if file_path and os.path.exists(file_path):
+        acquired = thumb_semaphore.acquire(timeout=2.0)
+        if acquired:
+            tmp_thumb = os.path.join(THUMBNAILS_DIR, f"{safe_id}.{threading.get_ident()}.tmp.jpg")
+            try:
+                if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 1000:
+                    return serve_cached_image(cached_thumb, 'image/jpeg')
+                cmd = [
+                    'ffmpeg',
+                    '-ss', '00:02:30',
+                    '-i', file_path,
+                    '-map', '0:v:0',
+                    '-vframes', '1',
+                    '-q:v', '3',
+                    '-vf', 'scale=640:-1',
+                    '-y', tmp_thumb
+                ]
+                subprocess.run(cmd, capture_output=True, timeout=8)
+                if os.path.exists(tmp_thumb) and os.path.getsize(tmp_thumb) > 500:
+                    os.replace(tmp_thumb, cached_thumb)
+                    return serve_cached_image(cached_thumb, 'image/jpeg')
+            except Exception:
+                pass
+            finally:
+                if os.path.exists(tmp_thumb):
+                    try: os.remove(tmp_thumb)
+                    except OSError: pass
+                thumb_semaphore.release()
+            
+    resp = Response(FALLBACK_SVG, mimetype='image/svg+xml')
+    resp.headers['Cache-Control'] = 'public, max-age=3600'
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    return resp
+
+def capture_frame_to_thumbnail(movie_id, file_path, timestamp_sec=120):
+    """
+    Capture a specific timestamp from the video and save as its thumbnail/poster.
+    """
+    if not file_path or not os.path.exists(file_path):
+        return False, "ไม่พบไฟล์วิดีโอต้นฉบับบน NAS"
+    cached_thumb = os.path.join(THUMBNAILS_DIR, f"{movie_id}.jpg")
+    try:
+        hh = int(timestamp_sec // 3600)
+        mm = int((timestamp_sec % 3600) // 60)
+        ss = int(timestamp_sec % 60)
+        ts_str = f"{hh:02d}:{mm:02d}:{ss:02d}"
+        cmd = [
+            'ffmpeg',
+            '-ss', ts_str,
+            '-i', file_path,
+            '-map', '0:v:0',
+            '-vframes', '1',
+            '-q:v', '2',
+            '-vf', 'scale=800:-1',
+            '-y', cached_thumb
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=12)
+        if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 500:
+            return True, cached_thumb
+        return False, "ไม่สามารถดึงภาพจากเวลานี้ได้"
+    except Exception as e:
+        return False, str(e)
+
+def convert_srt_to_vtt(srt_path):
+    if not srt_path or not os.path.exists(srt_path):
+        return "WEBVTT\n\n"
+    try:
+        content = None
+        for enc in ['utf-8-sig', 'utf-8', 'tis-620', 'cp874', 'cp1252']:
+            try:
+                with open(srt_path, 'r', encoding=enc) as f:
+                    content = f.read()
+                break
+            except UnicodeDecodeError:
+                continue
+        if not content:
+            with open(srt_path, 'r', errors='ignore') as f:
+                content = f.read()
+
+        ext = os.path.splitext(srt_path)[1].lower()
+        if ext in ['.ass', '.ssa']:
+            cues = ["WEBVTT\n"]
+            for line in content.splitlines():
+                if line.startswith("Dialogue:"):
+                    parts = line.split(",", 9)
+                    if len(parts) >= 10:
+                        start_t = parts[1].strip()
+                        end_t = parts[2].strip()
+                        # Pad H:MM:SS.cc -> 0H:MM:SS.cc0
+                        def _fmt_ass(t):
+                            m = re.match(r'(\d+):(\d{2}):(\d{2})\.(\d{2})', t)
+                            if not m: return "00:00:00.000"
+                            return f"{int(m.group(1)):02d}:{m.group(2)}:{m.group(3)}.{m.group(4)}0"
+                        txt = re.sub(r'\{[^}]*\}', '', parts[9]).replace('\\N', '\n').replace('\\n', '\n').strip()
+                        if txt:
+                            cues.append(f"{_fmt_ass(start_t)} --> {_fmt_ass(end_t)}\n{txt}\n")
+            return "\n".join(cues)
+
+        if content.lstrip().startswith("WEBVTT"):
+            return content
+        vtt_content = "WEBVTT\n\n" + re.sub(r'(\d{2}:\d{2}:\d{2}),(\d{3})', r'\1.\2', content)
+        return vtt_content
+    except Exception:
+        return "WEBVTT\n\n"
+
+def extract_embedded_subtitle_vtt(movie_id, file_path):
+    """Extract embedded subtitle stream (ASS/SRT/VTT) from MKV/MP4 into WebVTT and cache it."""
+    if not file_path or not os.path.exists(file_path):
+        return "WEBVTT\n\n"
+    cached_vtt = os.path.join(SUBTITLE_CACHE_DIR, f"{movie_id}.vtt")
+    if os.path.exists(cached_vtt):
+        try:
+            if os.path.getsize(cached_vtt) > 50:
+                with open(cached_vtt, 'r', encoding='utf-8', errors='ignore') as f:
+                    return f.read()
+            elif os.path.getsize(cached_vtt) <= 50:
+                # Corrupted or placeholder cache, remove to allow re-extraction
+                try:
+                    os.remove(cached_vtt)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    temp_vtt = cached_vtt + '.tmp'
+    try:
+        # First probe for specific subtitle stream (prefer 'tha' language if labeled)
+        map_target = '0:s:0'
+        try:
+            probe_cmd = ['ffprobe', '-v', 'error', '-show_entries', 'stream=index:stream_tags=language', '-select_streams', 's', '-of', 'json', file_path]
+            res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=8)
+            if res.returncode == 0:
+                data = json.loads(res.stdout)
+                streams = data.get('streams', [])
+                for idx, s in enumerate(streams):
+                    lang = (s.get('tags', {}).get('language') or '').lower()
+                    if lang in ['tha', 'th', 'thai']:
+                        map_target = f"0:s:{idx}"
+                        break
+        except Exception:
+            pass
+
+        cmd = [
+            'ffmpeg', '-y',
+            '-i', file_path,
+            '-map', map_target,
+            '-c:s', 'webvtt',
+            temp_vtt
+        ]
+        subprocess.run(cmd, capture_output=True, timeout=60)
+        if os.path.exists(temp_vtt) and os.path.getsize(temp_vtt) > 50:
+            if os.path.exists(cached_vtt):
+                try: os.remove(cached_vtt)
+                except OSError: pass
+            os.replace(temp_vtt, cached_vtt)
+            with open(cached_vtt, 'r', encoding='utf-8', errors='ignore') as f:
+                return f.read()
+    except Exception as e:
+        logger.warning(f"Failed to extract embedded subtitle for {movie_id}: {e}")
+    finally:
+        if os.path.exists(temp_vtt):
+            try: os.remove(temp_vtt)
+            except OSError: pass
+
+    return "WEBVTT\n\n"

@@ -1,0 +1,634 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>{{ movie.code or movie.title }} — JAV Studio Player</title>
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#e50914">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="apple-touch-icon" href="/static/icons/icon-192.svg">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css?v={{ asset_v }}">
+    <script src="/static/js/vendor/hls.min.js"></script>
+</head>
+<body>
+
+    <!-- Top Sticky Header -->
+    <header class="site-header">
+        <div class="app-container header-inner player-header-inner">
+            <div class="player-header-left">
+                <a href="/" class="btn btn-sm player-back-btn">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                    <span>หน้าหลัก</span>
+                </a>
+                <div class="player-header-title">
+                    {% if movie.code %}<span class="player-header-code">{{ movie.code }}</span>{% endif %}
+                    <span class="player-header-sub">{{ movie.title }}</span>
+                </div>
+            </div>
+
+            <div class="header-actions player-header-actions">
+                {% if is_admin %}
+                <span class="tag hide-on-xs" style="background:rgba(225,29,72,0.15); color:var(--accent); border:1px solid var(--accent); font-size:11px; padding:3px 7px;">👑 {{ admin_user }}</span>
+                {% else %}
+                <a href="/login?next=/player/{{ movie.id }}" class="btn btn-sm" title="เข้าสู่ระบบแอดมิน">
+                    <span>🔐</span>
+                    <span class="btn-label-desktop">เข้าสู่ระบบแอดมิน</span>
+                </a>
+                {% endif %}
+                <button id="btn-lights-off" class="btn btn-sm" onclick="toggleLightsOff()" title="ปิดไฟรอบข้าง (คีย์ลัด D)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+                    <span id="lights-off-label" class="btn-label-desktop">โหมดมืด</span>
+                </button>
+                <button class="btn btn-sm hide-below-lg" onclick="toggleTheaterMode()" title="ขยายจอเต็มคอนเทนเนอร์">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"></rect></svg>
+                    <span>ขยายจอ</span>
+                </button>
+                <a href="/admin" class="btn btn-sm" title="จัดการแอดมิน">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+                    <span class="btn-label-desktop">จัดการแอดมิน</span>
+                </a>
+            </div>
+        </div>
+    </header>
+
+    <!-- Cinema Lights-Off Backdrop -->
+    <div id="lights-off-backdrop" class="lights-off-backdrop" onclick="toggleLightsOff(false)" aria-hidden="true"></div>
+
+    <!-- Main Centered Container -->
+    <main id="main-player-container" class="app-container">
+        <div class="player-layout">
+
+            <!-- Left Column: Video Stage + Pro Controls + Metadata -->
+            <div style="min-width:0;">
+                <!-- Resume Playback Prompt Banner -->
+                <div id="resume-banner" class="resume-prompt-banner" style="display:none;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+                        <span id="resume-banner-text">คุณเคยดูค้างไว้</span>
+                    </div>
+                    <div class="resume-banner-actions">
+                        <button class="btn btn-sm btn-primary" onclick="confirmResumePlayback()">
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                            <span>ดูต่อจากจุดเดิม</span>
+                        </button>
+                        <button class="btn btn-sm" onclick="dismissResumeBanner()">เริ่มใหม่</button>
+                    </div>
+                </div>
+
+                <div id="player-frame" class="video-stage">
+                    <!-- Smart Buffer Indicator Pill & Preload Status -->
+                    <div id="buffer-indicator" class="buffer-indicator-pill" title="สถานะแคชบัฟเฟอร์ล่วงหน้า (Smart Video Buffer)">
+                        <span class="buffer-dot"></span>
+                        <span id="buffer-text">Buffer: พร้อมเล่น</span>
+                        <span id="buffer-speed" class="buffer-speed-badge" style="display:none;"></span>
+                    </div>
+
+                    <video
+                        id="cinema-video"
+                        class="video-element"
+                        playsinline
+                        webkit-playsinline
+                        x5-playsinline
+                        preload="auto"
+                        data-movie-id="{{ movie.id }}"
+                        data-extension="{{ movie.extension or '' }}"
+                        data-duration="{{ movie.duration_sec or 0 }}"
+                        data-resume-time="{{ movie.watch_progress.current_time if movie.watch_progress else 0 }}"
+                        data-title="{{ movie.title }}"
+                        data-code="{{ movie.code or '' }}"
+                        data-actress="{{ movie.actress or '' }}"
+                        data-studio="{{ movie.studio or '' }}"
+                        poster="/poster/{{ movie.id }}">
+                        {% if movie.subtitle_path or movie.has_sub_thai or (movie.extension and movie.extension|lower in ['.mkv', '.mp4']) %}
+                        <track id="subtitle-track" kind="subtitles" src="/subtitle/{{ movie.id }}" srclang="th" label="ไทย (Thai)" default>
+                        {% endif %}
+                    </video>
+
+                    <!-- Mobile Tap to Play Overlay -->
+                    <div id="tap-to-play-overlay" class="tap-play-overlay" onclick="startMobilePlayback()">
+                        <div class="tap-play-btn">
+                            <svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+                        </div>
+                        <span class="tap-play-text">แตะเพื่อเล่น (Tap to Play)</span>
+                    </div>
+
+                    <!-- YouTube-Style Double-Tap Seek Overlays (Left = Backward, Right = Forward) -->
+                    <div id="dt-seek-left" class="dt-seek-overlay dt-seek-left" aria-hidden="true">
+                        <div class="dt-seek-ripple"></div>
+                        <div class="dt-seek-content">
+                            <div class="dt-seek-arrows">
+                                <span class="dt-arrow">◀</span><span class="dt-arrow">◀</span><span class="dt-arrow">◀</span>
+                            </div>
+                            <div id="dt-seek-left-label" class="dt-seek-label">-10 วินาที</div>
+                        </div>
+                    </div>
+                    <div id="dt-seek-right" class="dt-seek-overlay dt-seek-right" aria-hidden="true">
+                        <div class="dt-seek-ripple"></div>
+                        <div class="dt-seek-content">
+                            <div class="dt-seek-arrows">
+                                <span class="dt-arrow">▶</span><span class="dt-arrow">▶</span><span class="dt-arrow">▶</span>
+                            </div>
+                            <div id="dt-seek-right-label" class="dt-seek-label">+10 วินาที</div>
+                        </div>
+                    </div>
+
+                    <!-- Auto-Play Next Countdown Overlay -->
+                    <div id="autoplay-countdown-overlay" style="display:none; position:absolute; inset:0; z-index:45; background:rgba(9,10,15,0.88); backdrop-filter:blur(10px); align-items:center; justify-content:center; padding:20px;">
+                        <div style="max-width:340px; width:100%; background:var(--bg-surface); border:1px solid var(--border-focus); border-radius:var(--radius-lg); padding:18px; text-align:center; box-shadow:0 16px 40px rgba(0,0,0,0.7);">
+                            <div style="font-size:11.5px; color:var(--accent); font-weight:700; text-transform:uppercase; letter-spacing:0.6px;">เรื่องถัดไปใน <span id="autoplay-countdown-sec">5</span> วินาที</div>
+                            <div id="autoplay-next-title" style="font-size:13.5px; font-weight:600; color:#fff; margin:8px 0 14px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden;">-</div>
+                            <div style="display:flex; gap:8px; justify-content:center;">
+                                <button class="btn btn-sm" onclick="cancelAutoPlayNext()">ยกเลิก</button>
+                                <button id="autoplay-play-now-btn" class="btn btn-sm btn-primary">เล่นทันที ▶</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Mobile Vertical Swipe HUD (Brightness / Volume) -->
+                    <div id="yt-swipe-hud" class="yt-swipe-hud" style="display:none;"></div>
+
+                    <!-- YouTube-Style Custom Player Overlay & Timeline Scrubber -->
+                    <div id="yt-player-controls" class="yt-controls-overlay">
+                        <div class="yt-controls-gradient"></div>
+
+                        <!-- YouTube Scrubber Bar Area -->
+                        <div id="yt-timeline-container" class="yt-timeline-container">
+                            <!-- Floating YouTube Video Preview Card / Tooltip -->
+                            <div id="yt-preview-tooltip" class="yt-preview-card" style="display:none;">
+                                <div class="yt-preview-thumb-box">
+                                    <canvas id="yt-preview-canvas" width="192" height="108" class="yt-preview-canvas"></canvas>
+                                    <div id="yt-preview-spinner" class="yt-preview-spinner" style="display:none;">
+                                        <div class="spinner" style="width:18px; height:18px;"></div>
+                                    </div>
+                                </div>
+                                <div id="yt-preview-time" class="yt-preview-time-badge">00:00</div>
+                            </div>
+
+                            <!-- The Progress Bar Track -->
+                            <div id="yt-progress-bar" class="yt-progress-bar">
+                                <div class="yt-progress-bg"></div>
+                                <div id="yt-buffered-ranges" class="yt-buffered-ranges"></div>
+                                <div id="yt-progress-buffered" class="yt-progress-buffered" style="width:0%;"></div>
+                                <div id="yt-progress-hover" class="yt-progress-hover" style="width:0%;"></div>
+                                <div id="yt-progress-played" class="yt-progress-played" style="width:0%;">
+                                    <div id="yt-scrubber-handle" class="yt-scrubber-thumb"></div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- YouTube Controls Bottom Bar -->
+                        <div class="yt-controls-bar">
+                            <div class="yt-controls-left">
+                                <button id="yt-btn-play" class="yt-control-btn" title="เล่น / พัก (Space / K)" onclick="togglePlayPause()">
+                                    <svg id="yt-icon-play" width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg>
+                                    <svg id="yt-icon-pause" width="19" height="19" viewBox="0 0 24 24" fill="currentColor" style="display:none;"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg>
+                                </button>
+                                <button class="yt-control-btn yt-hide-xs" title="ย้อนกลับ 10 วินาที (J / ←)" onclick="seekRelative(-10)">
+                                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><polyline points="3 3 3 8 8 8"></polyline><text x="7" y="15" font-size="8" fill="currentColor" stroke="none" font-weight="700">10</text></svg>
+                                </button>
+                                <button class="yt-control-btn yt-hide-xs" title="ไปข้างหน้า 10 วินาที (L / →)" onclick="seekRelative(10)">
+                                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><polyline points="21 3 21 8 16 8"></polyline><text x="7" y="15" font-size="8" fill="currentColor" stroke="none" font-weight="700">10</text></svg>
+                                </button>
+                                <div class="yt-volume-group">
+                                    <button id="yt-btn-volume" class="yt-control-btn" title="ปิด/เปิดเสียง (M)" onclick="toggleMute()">
+                                        <svg id="yt-icon-volume" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>
+                                    </button>
+                                    <input id="yt-volume-slider" type="range" min="0" max="1" step="0.05" value="1" class="yt-volume-slider" oninput="setPlayerVolume(this.value)">
+                                </div>
+                                <div class="yt-time-display">
+                                    <span id="yt-current-time">00:00</span>
+                                    <span style="opacity:0.6; margin:0 3px;">/</span>
+                                    <span id="yt-duration">00:00</span>
+                                </div>
+                            </div>
+
+                            <div class="yt-controls-right">
+                                {% if movie.subtitle_path or movie.has_sub_thai or (movie.extension and movie.extension|lower in ['.mkv', '.mp4']) %}
+                                <button id="yt-btn-cc" class="yt-control-btn active" title="เปิด/ปิดซับไตเติล (C)" onclick="toggleSubtitles()" style="color:var(--info);">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"></rect><path d="M7 15h4M15 15h2M7 11h2M13 11h4"></path></svg>
+                                </button>
+                                {% endif %}
+                                <button id="yt-btn-bookmark" class="yt-control-btn {{ 'active' if movie.is_saved else '' }}" title="บันทึกไว้ดูทีหลัง (Save like IG)" onclick="togglePlayerSaveClip('{{ movie.id }}')">
+                                    <svg width="16" height="16" viewBox="0 0 24 24" fill="{{ 'currentColor' if movie.is_saved else 'none' }}" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+                                </button>
+                                <button class="yt-control-btn yt-hide-xs" title="แคปภาพหน้าจอปัจจุบัน" onclick="captureScreenshot()">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="4"></circle></svg>
+                                </button>
+                                <button class="yt-control-btn yt-hide-xs" title="Picture-in-Picture" onclick="togglePiP()">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"></rect><rect x="12" y="9" width="8" height="6" rx="1"></rect></svg>
+                                </button>
+                                <button class="yt-control-btn hide-below-lg" title="โรงภาพยนตร์ (Theater Mode)" onclick="toggleTheaterMode()">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"></rect></svg>
+                                </button>
+                                <button id="yt-btn-fullscreen" class="yt-control-btn" title="เต็มจอ (F)" onclick="toggleFullscreen()">
+                                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Alternate Versions / Quality Switcher Bar -->
+                <div id="movie-variants-bar" class="variants-selector-card" {% if not movie.variants or movie.variants|length <= 1 %}style="display:none;"{% endif %}>
+                    <div class="variants-header">
+                        <div class="variants-title">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                                <polygon points="23 7 16 12 23 17 23 7"></polygon>
+                                <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+                            </svg>
+                            <span>เลือกไฟล์ / ความคมชัด (<span id="variants-count-num">{{ movie.variants|length if movie.variants else 0 }}</span> รายการ):</span>
+                        </div>
+                        <span class="variants-hint">สลับความชัดหรือตอนได้ทันที ไม่ต้องโหลดหน้าใหม่</span>
+                    </div>
+                    <div id="variants-list" class="variants-btn-group">
+                        {% if movie.variants %}
+                            {% for v in movie.variants %}
+                            <button class="variant-pill-btn {{ 'active' if v.is_current else '' }}" 
+                                    data-variant-id="{{ v.id }}"
+                                    data-variant-part="{{ v.part }}"
+                                    onclick="switchMovieVariant('{{ v.id }}')">
+                                {% if v.is_current %}<span class="variant-pill-check">✓</span>{% endif %}
+                                <span class="variant-pill-name">{{ v.label }}</span>
+                            </button>
+                            {% endfor %}
+                        {% endif %}
+                    </div>
+                </div>
+
+                <!-- Collapsible Pro Player Control Deck (Closed by default) -->
+                <div class="player-deck-container">
+                    <button id="btn-toggle-pro-deck" class="deck-toggle-bar" onclick="toggleProDeck()" title="คลิกเพื่อเปิด / ย่อเครื่องมือควบคุม">
+                        <div class="deck-toggle-left">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" style="flex-shrink:0;">
+                                <circle cx="12" cy="12" r="3"></circle>
+                                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+                            </svg>
+                            <span class="deck-toggle-title">เครื่องมือควบคุม (Pro Tools)</span>
+                            <span id="deck-live-summary" class="deck-toggle-summary">(สตรีมตรง • 1.0x • เสียงปกติ)</span>
+                        </div>
+                        <div class="deck-toggle-right">
+                            <span id="deck-toggle-text">เปิดเครื่องมือ</span>
+                            <svg id="deck-toggle-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="transition:transform 0.25s ease;">
+                                <polyline points="6 9 12 15 18 9"></polyline>
+                            </svg>
+                        </div>
+                    </button>
+
+                    <!-- Collapsible Deck Body (display:none by default) -->
+                    <div id="player-control-deck-body" class="player-control-deck pro-deck-modern" style="display:none;">
+                        <!-- Quick Seek Strip -->
+                        <div class="pro-section-card">
+                            <div class="pro-section-head">
+                                <span class="pro-section-title">⚡ ข้ามเวลาด่วน (Quick Seek)</span>
+                            </div>
+                            <div class="pro-seek-strip">
+                                <button class="pro-pill-btn" onclick="seekRelative(-30)">-30s</button>
+                                <button class="pro-pill-btn" onclick="seekRelative(-10)">-10s</button>
+                                <button class="pro-pill-btn" onclick="seekRelative(10)">+10s</button>
+                                <button class="pro-pill-btn" onclick="seekRelative(30)">+30s</button>
+                                <button class="pro-pill-btn" onclick="seekRelative(60)">+1m</button>
+                                <button class="pro-pill-btn pro-pill-accent" onclick="seekRelative(90)" title="ข้ามช่วงต้น (Skip Intro +90s)">⏭ +90s</button>
+                                <button class="pro-pill-btn" onclick="seekRelative(300)">+5m</button>
+                            </div>
+                        </div>
+
+                        <!-- Modular Control Tiles -->
+                        <div class="pro-tiles-grid">
+                            <!-- Tile 1: Stream Engine -->
+                            <div class="pro-tile">
+                                <div class="pro-tile-head">
+                                    <span class="pro-tile-label">📡 ระบบสตรีม</span>
+                                    <span id="active-stream-badge" class="tag tag-quality" style="font-size:10.5px; padding:2px 8px; border-radius:999px;">โหมด: อัตโนมัติ</span>
+                                </div>
+                                <select id="stream-mode-select" class="select-control pro-select-full" onchange="switchStreamMode(this.value)">
+                                    <option value="auto" selected>อัตโนมัติ (แนะนำ)</option>
+                                    <option value="direct">สตรีมตรง (Direct HTTP 206)</option>
+                                    <option value="hls">HLS (รองรับมือถือ/iOS)</option>
+                                    <option value="remux">Live Remux (แก้เสียง MKV)</option>
+                                </select>
+                            </div>
+
+                            <!-- Tile 2: Speed & Audio Boost -->
+                            <div class="pro-tile">
+                                <div class="pro-tile-head">
+                                    <span class="pro-tile-label">🎚️ ความเร็ว &amp; เร่งเสียง</span>
+                                </div>
+                                <div class="pro-dual-grid">
+                                    <select id="speed-select" class="select-control pro-select-full" onchange="setPlaybackSpeed(this.value)" title="ความเร็วในการเล่น">
+                                        <option value="0.5">0.5x</option>
+                                        <option value="0.75">0.75x</option>
+                                        <option value="1" selected>1.0x ปกติ</option>
+                                        <option value="1.25">1.25x</option>
+                                        <option value="1.5">1.5x</option>
+                                        <option value="2">2.0x</option>
+                                    </select>
+                                    <select id="boost-select" class="select-control pro-select-full" onchange="setAudioBoost(this.value)" title="เร่งความดังเสียง">
+                                        <option value="1" selected>เสียง 100%</option>
+                                        <option value="1.5">เสียง 150%</option>
+                                        <option value="2">เสียง 200%</option>
+                                        <option value="3">เสียง 300%</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <!-- Tile 3: Display & A-B Loop -->
+                            <div class="pro-tile">
+                                <div class="pro-tile-head">
+                                    <span class="pro-tile-label">🔁 เล่นวน &amp; หน้าจอ</span>
+                                </div>
+                                <div class="pro-action-wrap">
+                                    <div class="pro-segmented">
+                                        <button id="btn-loop-a" class="pro-seg-btn" onclick="setLoopPoint('A')">จุด A</button>
+                                        <button id="btn-loop-b" class="pro-seg-btn" onclick="setLoopPoint('B')">จุด B</button>
+                                        <button id="btn-loop-clear" class="pro-seg-btn" onclick="clearLoop()" style="display:none; color:var(--accent);">ล้าง</button>
+                                    </div>
+                                    <button class="pro-pill-btn" onclick="cycleVideoFit()" title="ปรับสัดส่วนภาพ">
+                                        <span id="fit-label">สัดส่วน: ปกติ</span>
+                                    </button>
+                                    <button class="pro-pill-btn" onclick="togglePiP()" title="Picture-in-Picture">PiP</button>
+                                </div>
+                            </div>
+
+                            <!-- Tile 4: Subtitle Sync & Frame Capture -->
+                            <div class="pro-tile">
+                                <div class="pro-tile-head">
+                                    <span class="pro-tile-label">💬 จูนซับ &amp; แคปภาพ</span>
+                                </div>
+                                <div class="pro-action-wrap">
+                                    <div class="pro-segmented">
+                                        <button class="pro-seg-btn" onclick="shiftSubtitleOffset(-0.5)" title="เลื่อนซับเร็วขึ้น 0.5 วินาที">-0.5s</button>
+                                        <span id="sub-offset-badge" class="pro-seg-val">0.0s</span>
+                                        <button class="pro-seg-btn" onclick="shiftSubtitleOffset(0.5)" title="เลื่อนซับช้าลง 0.5 วินาที">+0.5s</button>
+                                    </div>
+                                    <button class="pro-pill-btn" onclick="captureScreenshot()" title="บันทึกภาพหน้าจอปัจจุบันเป็นไฟล์ JPG">
+                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path><circle cx="12" cy="13" r="4"></circle></svg>
+                                        <span>แคปภาพ</span>
+                                    </button>
+                                    <button class="pro-pill-btn" onclick="setCurrentFrameAsPoster()" title="ใช้ภาพฉากปัจจุบันเป็นรูปปกของเรื่องนี้">
+                                        <span>ตั้งเป็นปก</span>
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Bottom Bar: Autoplay Toggle & Scene Markers -->
+                        <div class="pro-bottom-bar">
+                            <label class="pro-switch-row" title="เล่นเรื่องถัดไปอัตโนมัติเมื่อจบเรื่อง">
+                                <input id="autoplay-next-toggle" type="checkbox" class="pro-switch-input" onchange="toggleAutoPlayNext(this.checked)">
+                                <span class="pro-switch-track"></span>
+                                <span class="pro-switch-text">เล่นถัดไปอัตโนมัติ</span>
+                            </label>
+
+                            <div class="pro-markers-wrap">
+                                <button class="btn btn-sm btn-primary pro-marker-btn" onclick="addSceneMarker()">
+                                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+                                    <span>ปักหมุดฉากนี้</span>
+                                </button>
+                                <div id="markers-list" class="marker-chips">
+                                    <span style="font-size:12px; color:var(--text-muted);">ยังไม่มีหมุดเวลาที่บันทึกไว้</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Movie Details Card -->
+                <div class="panel-card player-meta-section" style="margin-top:14px;">
+                    <div class="player-meta-top">
+                        <div style="min-width:0; flex:1;">
+                            <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-bottom:8px;">
+                                {% if movie.code %}<span class="tag tag-code" style="font-size:12px; padding:3px 8px;">{{ movie.code }}</span>{% endif %}
+                                {% if movie.has_sub_thai %}<span class="tag tag-sub" style="font-size:11.5px; padding:3px 8px;">ซับไทย</span>{% endif %}
+                                {% if movie.is_uncensored %}<span class="tag tag-uncen" style="font-size:11.5px; padding:3px 8px;">ลบเซ็นเซอร์</span>{% endif %}
+                                <span class="tag tag-quality" style="font-size:11.5px; padding:3px 8px;">{{ movie.quality }}</span>
+                                <span class="tag tag-quality" style="font-size:11.5px; padding:3px 8px;">{{ movie.size_fmt }}</span>
+                                <span class="tag tag-quality" style="font-size:11.5px; padding:3px 8px;">{{ movie.extension.upper() }}</span>
+                            </div>
+                            <h1 class="player-movie-title">{{ movie.title }}</h1>
+                        </div>
+
+                        <div class="player-action-btns">
+                            <button id="save-btn-player" class="btn {{ 'btn-primary' if movie.is_saved else '' }}" onclick="togglePlayerSaveClip('{{ movie.id }}')" title="บันทึกไว้ดูทีหลัง (Save like IG)">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="{{ 'currentColor' if movie.is_saved else 'none' }}" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+                                <span id="save-btn-label">{{ 'บันทึกแล้ว' if movie.is_saved else 'ไว้ดูทีหลัง' }}</span>
+                            </button>
+                            <button id="fav-btn-player" class="btn {{ 'btn-primary' if movie.is_favorite else '' }}" onclick="togglePlayerFavorite('{{ movie.id }}')">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="{{ 'currentColor' if movie.is_favorite else 'none' }}" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>
+                                <span>รายการโปรด</span>
+                            </button>
+                            <button id="playlist-btn-player" class="btn" onclick="openPlayerPlaylistModal('{{ movie.id }}')" title="เพิ่มลงเพลย์ลิสต์ส่วนตัว">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><circle cx="4" cy="6" r="1"></circle><circle cx="4" cy="12" r="1"></circle><circle cx="4" cy="18" r="1"></circle></svg>
+                                <span>+ เพลย์ลิสต์</span>
+                            </button>
+                            <button class="btn hide-below-md" onclick="openHotkeysModal()" title="วิธีใช้งานคีย์ลัดคีย์บอร์ด (กด ? ได้เช่นกัน)">
+                                <span>⌨️ คีย์ลัด</span>
+                            </button>
+                            <a href="/download/{{ movie.id }}" class="btn" title="ดาวน์โหลดไฟล์ต้นฉบับจาก NAS">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+                                <span>ดาวน์โหลด</span>
+                            </a>
+                        </div>
+                    </div>
+
+                    <div class="player-info-strip">
+                        <div>นางเอก: <a href="/?actress={{ movie.actress | urlencode }}" style="color:#fff; font-weight:600; text-decoration:underline;">{{ movie.actress }}</a></div>
+                        <div>หมวดหมู่: <strong style="color:var(--text-primary);">{{ movie.collection }}</strong></div>
+                        <div>เข้าชมแล้ว: <strong style="color:var(--text-primary);">{{ movie.views or 1 }} ครั้ง</strong></div>
+                    </div>
+
+                    <!-- Stream Mode & NAS Path -->
+                    <div class="player-stream-row">
+                        <div class="player-stream-btns">
+                            <span class="deck-label" style="margin-right:2px;">โหมดสตรีม:</span>
+                            <button id="mode-direct" class="btn btn-sm" onclick="setStreamMode('direct')" title="เล่นไฟล์โดยตรง ไม่ผ่านการแปลง">Direct (HTTP 206)</button>
+                            <button id="mode-hls" class="btn btn-sm" onclick="setStreamMode('hls')" title="สตรีม HLS แปลงสด เหมาะกับมือถือและ MKV">HLS (มือถือ/MKV)</button>
+                            <button id="mode-remux" class="btn btn-sm" onclick="setStreamMode('remux')" title="Live Remux แก้เสียง MKV ให้เล่นได้">Live Remux</button>
+                        </div>
+                        <div class="player-nas-path">
+                            NAS: {{ movie.rel_path }}
+                        </div>
+                    </div>
+                </div>
+
+                <!-- JAV Synopsis & Metadata Card -->
+                <div class="panel-card player-synopsis-card" style="margin-top:14px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; flex-wrap:wrap; gap:8px;">
+                        <div style="font-size:13.5px; font-weight:700; color:#fff; display:flex; align-items:center; gap:6px;">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
+                            <span>ข้อมูลเรื่องย่อและรายละเอียด (JAV Metadata)</span>
+                        </div>
+                        {% if is_admin %}
+                        <button id="btn-fetch-meta" class="btn btn-sm" style="font-size:11.5px; padding:4px 10px;" onclick="fetchMovieMetadata('{{ movie.id }}')">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+                            <span>ดึงข้อมูลจากเน็ต (JavDB/JavGuru)</span>
+                        </button>
+                        {% endif %}
+                    </div>
+
+                    <div class="jav-meta-grid">
+                        <div>ค่ายหนัง / Studio: <strong id="meta-studio" style="color:#fff;">{{ movie.studio or '-' }}</strong></div>
+                        <div>วันวางจำหน่าย: <strong id="meta-date" style="color:var(--text-secondary);">{{ movie.release_date or '-' }}</strong></div>
+                        <div>ผู้กำกับ: <strong id="meta-director" style="color:var(--text-secondary);">{{ movie.director or '-' }}</strong></div>
+                        <div>ซีรีส์: <strong id="meta-series" style="color:var(--text-secondary);">{{ movie.series or '-' }}</strong></div>
+                    </div>
+
+                    <div style="font-size:13px; line-height:1.6; color:var(--text-secondary);">
+                        <div style="font-weight:600; color:#fff; margin-bottom:4px; font-size:12px; text-transform:uppercase; letter-spacing:0.5px;">เรื่องย่อ (Synopsis):</div>
+                        <div id="meta-desc" style="white-space:pre-wrap; background:rgba(0,0,0,0.2); padding:10px 12px; border-radius:var(--radius-sm); border-left:3px solid var(--accent); word-break:break-word;">{{ movie.description or 'ยังไม่มีข้อมูลเรื่องย่อ (กด "ดึงข้อมูลจากเน็ต" เพื่อค้นหาอัตโนมัติจากฐานข้อมูล JAV)' }}</div>
+                    </div>
+                </div>
+
+                <!-- Personal Star Rating & Notes Card -->
+                <div class="panel-card player-user-card" style="margin-top:14px;">
+                    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+                        <div style="font-size:13.5px; font-weight:700; color:#fff; display:flex; align-items:center; gap:6px;">
+                            <span>⭐</span>
+                            <span>คะแนน & บันทึกส่วนตัว (Personal Rating & Notes)</span>
+                        </div>
+                        <span id="rating-status-hint" style="font-size:11.5px; color:var(--text-muted);">คลิกดาวเพื่อให้คะแนน</span>
+                    </div>
+                    
+                    <div style="display:flex; align-items:center; gap:14px; margin-bottom:12px; flex-wrap:wrap;">
+                        <div class="star-rating-box" id="star-rating-widget" data-movie-id="{{ movie.id }}" data-current-rating="{{ movie.rating or 0 }}">
+                            <span class="star-item {{ 'active' if (movie.rating or 0) >= 1 else '' }}" data-value="1" onclick="setUserRating('{{ movie.id }}', 1)">★</span>
+                            <span class="star-item {{ 'active' if (movie.rating or 0) >= 2 else '' }}" data-value="2" onclick="setUserRating('{{ movie.id }}', 2)">★</span>
+                            <span class="star-item {{ 'active' if (movie.rating or 0) >= 3 else '' }}" data-value="3" onclick="setUserRating('{{ movie.id }}', 3)">★</span>
+                            <span class="star-item {{ 'active' if (movie.rating or 0) >= 4 else '' }}" data-value="4" onclick="setUserRating('{{ movie.id }}', 4)">★</span>
+                            <span class="star-item {{ 'active' if (movie.rating or 0) >= 5 else '' }}" data-value="5" onclick="setUserRating('{{ movie.id }}', 5)">★</span>
+                        </div>
+                        <span id="rating-label-text" style="font-size:13px; font-weight:600; color:#f59e0b;">{{ movie.rating or 0 }} / 5 ดาว</span>
+                        <button class="btn btn-sm btn-ghost" onclick="clearUserRating('{{ movie.id }}')" style="font-size:11px; padding:2px 8px;" title="ลบคะแนน">ลบดาว</button>
+                    </div>
+
+                    <div>
+                        <textarea id="user-private-notes" class="form-input" rows="2" placeholder="เขียนโน้ตส่วนตัวช่วยจำสำหรับเรื่องนี้... (บันทึกอัตโนมัติเมื่อพิมพ์เสร็จ)" style="width:100%; resize:vertical; font-size:12.5px;" onblur="saveUserNote('{{ movie.id }}')">{{ movie.notes or '' }}</textarea>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Right Column: Related Recommendations & Actress Hub -->
+            <aside class="player-sidebar">
+                <!-- Actress Showcase Card -->
+                <div id="actress-showcase-card" class="actress-showcase-panel" style="display:none;">
+                    <div class="actress-showcase-header">
+                        <img id="actress-avatar" src="/poster/{{ movie.id }}" class="actress-showcase-avatar" alt="Actress">
+                        <div class="actress-showcase-info">
+                            <span class="actress-showcase-label">ผลงานของนางเอก</span>
+                            <h3 id="actress-name-title" class="actress-showcase-name">{{ movie.actress }}</h3>
+                            <span id="actress-stat-badge" class="actress-showcase-badge">0 เรื่องในคลัง</span>
+                        </div>
+                    </div>
+                    <a id="actress-all-link" href="/?actress={{ movie.actress | urlencode }}" class="btn btn-sm btn-block actress-view-all-btn">
+                        <span>ดูผลงานทั้งหมดของนางเอกคนนี้ ➔</span>
+                    </a>
+                </div>
+
+                <!-- Tabs: Actress Works vs Same Series/Set -->
+                <div class="related-tabs-bar">
+                    <button id="tab-btn-actress" class="related-tab-btn active" onclick="switchRelatedTab('actress')">
+                        <span id="tab-label-actress">ผลงานนางเอก</span>
+                    </button>
+                    <button id="tab-btn-collection" class="related-tab-btn" onclick="switchRelatedTab('collection')">
+                        <span>หมวดหมู่เดียวกัน</span>
+                    </button>
+                    <button id="tab-btn-all" class="related-tab-btn" onclick="switchRelatedTab('all')">
+                        <span>เรื่องอื่นๆ</span>
+                    </button>
+                </div>
+
+                <div id="related-grid" class="related-movies-grid">
+                    <div style="text-align:center; padding:24px; color:var(--text-muted);">
+                        <span class="spinner"></span>
+                    </div>
+                </div>
+            </aside>
+
+        </div>
+    </main>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-bottom-nav">
+        <a href="/" class="mob-nav-item">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+            <span>หน้าแรก</span>
+        </a>
+        <a href="/#folder-browser-section" class="mob-nav-item">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+            <span>โฟลเดอร์</span>
+        </a>
+        <button class="mob-nav-item" onclick="openPlayerPlaylistModal('{{ movie.id }}')">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><circle cx="4" cy="6" r="1"></circle><circle cx="4" cy="12" r="1"></circle><circle cx="4" cy="18" r="1"></circle></svg>
+            <span>+เพลย์ลิสต์</span>
+        </button>
+        <button class="mob-nav-item {{ 'active' if movie.is_saved else '' }}" onclick="togglePlayerSaveClip('{{ movie.id }}')">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="{{ 'currentColor' if movie.is_saved else 'none' }}" stroke="currentColor" stroke-width="2"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+            <span>ไว้ดูทีหลัง</span>
+        </button>
+        <a href="/admin" class="mob-nav-item">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+            <span>ตั้งค่า/NAS</span>
+        </a>
+    </nav>
+
+    <!-- ==================== KEYBOARD HOTKEYS GUIDE MODAL ==================== -->
+    <div id="hotkeys-modal" class="modal-backdrop" onclick="closeHotkeysModalOnBackdrop(event)">
+        <div class="modal-content-card" style="max-width:540px;">
+            <div class="modal-header-bar">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span style="font-size:20px;">⌨️</span>
+                    <div>
+                        <h2 style="font-size:17px; font-weight:700; color:#fff; margin:0;">ปุ่มลัดคีย์บอร์ด (Keyboard Shortcuts)</h2>
+                        <div style="font-size:12px; color:var(--text-muted);">ควบคุมเครื่องเล่นวิดีโออย่างมืออาชีพ</div>
+                    </div>
+                </div>
+                <button class="modal-close-btn" onclick="closeHotkeysModal()">✕</button>
+            </div>
+
+            <div class="hotkeys-grid">
+                <div class="hotkey-item"><kbd>Space</kbd> / <kbd>K</kbd> <span>เล่น / หยุดชั่วคราว (Play/Pause)</span></div>
+                <div class="hotkey-item"><kbd>F</kbd> <span>เต็มจอ / ออกจากเต็มจอ (Fullscreen)</span></div>
+                <div class="hotkey-item"><kbd>M</kbd> <span>เปิด / ปิดเสียง (Mute/Unmute)</span></div>
+                <div class="hotkey-item"><kbd>J</kbd> / <kbd>L</kbd> <span>ย้อนกลับ / ข้ามไปข้างหน้า 10 วินาที</span></div>
+                <div class="hotkey-item"><kbd>←</kbd> / <kbd>→</kbd> <span>ย้อนกลับ / ข้ามไปข้างหน้า 5 วินาที</span></div>
+                <div class="hotkey-item"><kbd>↑</kbd> / <kbd>↓</kbd> <span>เพิ่ม / ลดระดับเสียง 5%</span></div>
+                <div class="hotkey-item"><kbd>&gt;</kbd> / <kbd>&lt;</kbd> <span>เพิ่มความเร็ว / ลดความเร็วการเล่น</span></div>
+                <div class="hotkey-item"><kbd>0</kbd> - <kbd>9</kbd> <span>กระโดดไปที่ 0% - 90% ของความยาว</span></div>
+                <div class="hotkey-item"><kbd>?</kbd> <span>เปิด / ปิดหน้าต่างแนะนำคีย์ลัดนี้</span></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== PLAYER PLAYLIST PICKER MODAL ==================== -->
+    <div id="player-playlist-modal" class="modal-backdrop" onclick="closePlayerPlaylistModalOnBackdrop(event)">
+        <div class="modal-content-card" style="max-width:440px;">
+            <div class="modal-header-bar">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span style="font-size:20px;">📋</span>
+                    <div>
+                        <h2 style="font-size:16px; font-weight:700; color:#fff; margin:0;">เพิ่มลงเพลย์ลิสต์ (Add to Playlist)</h2>
+                        <div style="font-size:12px; color:var(--text-muted);">เลือกเพลย์ลิสต์ที่ต้องการเก็บเรื่องนี้ไว้</div>
+                    </div>
+                </div>
+                <button class="modal-close-btn" onclick="closePlayerPlaylistModal()">✕</button>
+            </div>
+
+            <div id="player-playlists-list" style="margin:14px 0; max-height:260px; overflow-y:auto;">
+                <!-- Populated dynamically -->
+            </div>
+
+            <div style="display:flex; gap:8px; border-top:1px solid var(--border-subtle); padding-top:12px;">
+                <input id="new-playlist-title-input" class="form-input" type="text" placeholder="ชื่อเพลย์ลิสต์ใหม่..." style="flex:1;">
+                <button class="btn btn-sm btn-primary" onclick="createNewPlaylistFromPlayer('{{ movie.id }}')">+ สร้างใหม่</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/js/player.js?v={{ asset_v }}"></script>
+</body>
+</html>

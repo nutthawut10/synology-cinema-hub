@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, minimum-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>JAV Studio Hub — Synology Media Server</title>
+    <link rel="manifest" href="/manifest.json">
+    <meta name="theme-color" content="#e50914">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="apple-touch-icon" href="/static/icons/icon-192.svg">
+    <link rel="dns-prefetch" href="https://fonts.googleapis.com">
+    <link rel="dns-prefetch" href="https://fonts.gstatic.com">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/static/css/style.css?v={{ asset_v }}">
+</head>
+<body>
+
+    <!-- Top Sticky Header -->
+    <header class="site-header">
+        <div class="app-container header-inner">
+            <a href="/" class="brand-link" onclick="resetFilters(); return false;">
+                <div class="brand-mark">18+</div>
+                <span class="brand-text">JAV STUDIO</span>
+                <span class="brand-sub">NAS STREAM</span>
+            </a>
+
+            <!-- Instant Search -->
+            <div class="header-search">
+                <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                </svg>
+                <input id="search-input" class="search-field" type="text" placeholder="ค้นหารหัส (SSIS, MIDV, PRED), ชื่อนางเอก หรือชื่อเรื่อง...">
+                <button id="search-clear" class="search-clear-btn" title="ล้างคำค้นหา">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+            </div>
+
+            <!-- Right Actions & NAS Status -->
+            <div class="header-actions">
+                <button class="btn btn-sm" onclick="pickRandomMovie()" title="สุ่มหนัง 1 เรื่องให้ดู (Random Pick)">
+                    <span>🎲</span>
+                    <span class="hide-below-md">สุ่มเรื่อง</span>
+                </button>
+
+                <button class="btn btn-sm hide-below-md" onclick="openActressHubModal()" title="ทำเนียบดารา (Actress Hub)">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+                    <span>ดารา</span>
+                </button>
+
+                <button class="btn btn-sm hide-below-md" onclick="openPlaylistsModal()" title="เพลย์ลิสต์ส่วนตัว (Playlists)">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
+                    <span>เพลย์ลิสต์</span>
+                </button>
+
+                <a id="nas-pill" class="nas-badge" href="{{ synology_url }}" target="_blank" title="เปิดหน้าจัดการ Synology DSM">
+                    <span id="nas-status-dot" class="status-indicator"></span>
+                    <span class="nas-host-label">NAS {{ nas_cfg.nas_host }}</span>
+                    <span id="nas-status-text" style="font-family:'JetBrains Mono',monospace; font-size:11px; color:var(--text-muted);">...</span>
+                </a>
+
+                {% if is_admin %}
+                <button id="btn-rescan" class="btn btn-sm" onclick="triggerRescan()" title="สแกนคลังหนังบน NAS ใหม่">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/>
+                    </svg>
+                    <span>สแกน</span>
+                </button>
+                {% endif %}
+
+                {% if is_logged_in or is_admin %}
+                <div class="user-profile-pill" style="display:flex; align-items:center; gap:6px;">
+                    <span class="profile-avatar-badge" style="width:24px; height:24px; border-radius:50%; background:{{ current_avatar_color }}; color:#fff; display:inline-flex; align-items:center; justify-content:center; font-size:11px; font-weight:700; flex-shrink:0;">
+                        {{ (current_display_name or current_user or 'U')[0]|upper }}
+                    </span>
+                    <span class="hide-below-md" style="font-size:12px; font-weight:600; max-width:90px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">{{ current_display_name or current_user }}</span>
+                    <span class="badge" style="font-size:10px; padding:2px 6px; border-radius:999px; background:{{ 'rgba(229,9,20,0.2)' if is_admin else 'rgba(14,165,233,0.18)' }}; color:{{ '#ff6b6b' if is_admin else '#38bdf8' }}; border:1px solid {{ 'rgba(229,9,20,0.4)' if is_admin else 'rgba(56,189,248,0.35)' }};">{{ 'ADMIN' if is_admin else 'USER' }}</span>
+                    {% if is_admin %}
+                    <a href="/admin" class="btn btn-sm btn-primary" title="แดชบอร์ดแอดมิน">
+                        <span>👑 แอดมิน</span>
+                    </a>
+                    {% endif %}
+                    <a href="/logout" class="btn btn-sm" title="ออกจากระบบ">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg>
+                    </a>
+                </div>
+                {% else %}
+                <div style="display:flex; align-items:center; gap:6px;">
+                    <a href="/login?next=/" class="btn btn-sm" title="เข้าสู่ระบบ">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
+                        <span>เข้าสู่ระบบ</span>
+                    </a>
+                    <a href="/login?mode=register&next=/" class="btn btn-sm btn-primary hide-below-md" title="สมัครสมาชิกสร้างโปรไฟล์ใหม่">
+                        <span>สมัครสมาชิก</span>
+                    </a>
+                </div>
+                {% endif %}
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Centered Container -->
+    <main class="app-container">
+
+        <!-- Hero Highlight Section -->
+        <section class="hero-section">
+            <div id="hero-banner" class="hero-card">
+                <div class="hero-backdrop"></div>
+                <div class="hero-body">
+                    <div class="hero-meta-tags">
+                        <span id="hero-badge-code" class="tag tag-code">FEATURED</span>
+                        <span id="hero-badge-actress" class="tag tag-quality">ACTRESS</span>
+                        <span id="hero-badge-quality" class="tag tag-quality">1080p</span>
+                    </div>
+                    <h1 id="hero-title" class="hero-title">กำลังเชื่อมต่อคลังภาพยนตร์จาก Synology NAS...</h1>
+                    <p id="hero-desc" class="hero-subtitle"></p>
+                    <div class="hero-actions">
+                        <a id="hero-play-btn" href="#" class="btn btn-primary">
+                            <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                            <span>เล่นเรื่องนี้</span>
+                        </a>
+                        <button class="btn" onclick="pickRandomHero()">
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"></polyline><line x1="4" y1="20" x2="21" y2="3"></line><polyline points="21 16 21 21 16 21"></polyline><line x1="15" y1="15" x2="21" y2="21"></line><line x1="4" y1="4" x2="9" y2="9"></line></svg>
+                            <span>สุ่มเรื่องแนะนำ</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Library Metrics Strip -->
+        <section class="metrics-strip">
+            <div class="metric-box">
+                <div>
+                    <div class="metric-label">ภาพยนตร์ทั้งหมด</div>
+                    <div id="stat-total-movies" class="metric-value">0</div>
+                </div>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="1.75"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect><line x1="7" y1="2" x2="7" y2="22"></line><line x1="17" y1="2" x2="17" y2="22"></line><line x1="2" y1="12" x2="22" y2="12"></line></svg>
+            </div>
+            <div class="metric-box">
+                <div>
+                    <div class="metric-label">พื้นที่จัดเก็บ NAS</div>
+                    <div id="stat-total-storage" class="metric-value">0 GB</div>
+                </div>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="1.75"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
+            </div>
+            <div class="metric-box" onclick="openActressHubModal()" style="cursor:pointer;" title="คลิกเพื่อเปิดทำเนียบดาราทั้งหมด">
+                <div>
+                    <div class="metric-label">รายชื่อนางเอก (ดูทั้งหมด) ↗</div>
+                    <div id="stat-actresses" class="metric-value">0</div>
+                </div>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="1.75"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+            </div>
+            <div class="metric-box">
+                <div>
+                    <div class="metric-label">มีบรรยายซับไทย</div>
+                    <div id="stat-subthai" class="metric-value" style="color:var(--info);">0</div>
+                </div>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--info)" stroke-width="1.75"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>
+            </div>
+            <div class="metric-box">
+                <div>
+                    <div class="metric-label">ลบเซ็นเซอร์ (Uncen)</div>
+                    <div id="stat-uncensored" class="metric-value" style="color:var(--accent);">0</div>
+                </div>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.75"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+            </div>
+            <div class="metric-box" onclick="document.querySelector('.filter-btn[data-filter=\'saved\']').click()" style="cursor:pointer;" title="คลิกเพื่อดูคลิปที่บันทึกไว้ดูทีหลัง">
+                <div>
+                    <div class="metric-label">ไว้ดูทีหลัง (Saved)</div>
+                    <div id="stat-saved" class="metric-value" style="color:#f59e0b;">0</div>
+                </div>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="1.75"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+            </div>
+        </section>
+
+        <!-- Continue Watching Section -->
+        <section id="continue-watching-section" class="continue-watching-section" style="display:none;">
+            <div class="section-header">
+                <div class="section-title">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="var(--accent)"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                    <span>กำลังดูค้างอยู่ (Continue Watching)</span>
+                    <span id="continue-count-badge" class="badge-count" style="font-size:11px; padding:2px 7px; background:var(--accent-soft); color:#fff; border-radius:999px;">0</span>
+                </div>
+            </div>
+            <div id="continue-watching-container" class="continue-watching-scroll">
+                <!-- Loaded dynamically by app.js -->
+            </div>
+        </section>
+
+        <!-- Actress Filter Strip -->
+        <section class="section-block">
+            <div class="section-header">
+                <div class="section-title">
+                    <span>เลือกตามนางเอก</span>
+                </div>
+            </div>
+            <div id="actress-list" class="actress-scroll">
+                <!-- Populated dynamically -->
+            </div>
+        </section>
+
+        <!-- ==================== NAS FOLDER BROWSER SECTION ==================== -->
+        <section id="folder-browser-section" class="folder-browser-panel">
+            <div class="folder-nav-header" id="folder-nav-header-row">
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0;">
+                    <button id="folder-toggle-head-btn" class="folder-title-btn" onclick="toggleFolderGridVisibility()" title="คลิกเพื่อเปิด / ย่อรายการโฟลเดอร์ทั้งหมด">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2">
+                            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                        </svg>
+                        <span>เลือกดูตามโฟลเดอร์ (NAS Folders)</span>
+                        <svg id="folder-chevron-head" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="transition:transform 0.25s ease;">
+                            <polyline points="6 9 12 15 18 9"></polyline>
+                        </svg>
+                    </button>
+
+                    <button id="btn-folder-up" class="btn btn-sm" style="display:none; height:28px; padding:0 10px; font-size:12px;" onclick="navigateFolderUp()">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"></polyline></svg>
+                        <span>ย้อนกลับ</span>
+                    </button>
+
+                    <!-- Dynamic Breadcrumb Trail -->
+                    <div id="folder-breadcrumbs" class="breadcrumb-bar"></div>
+                </div>
+
+                <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                    <span id="folder-summary-stat" style="font-size:12px; color:var(--text-muted);"></span>
+
+                    <select id="folder-jump-select" class="select-control" style="height:28px; padding:0 8px; font-size:11.5px; max-width:180px;" onchange="if(this.value){ selectFolder(this.value); toggleFolderGridVisibility(true); }" title="กระโดดไปยังโฟลเดอร์">
+                        <option value="">-- ไปยังโฟลเดอร์... --</option>
+                    </select>
+
+                    <select id="folder-sort-select" class="select-control" style="height:28px; padding:0 8px; font-size:11.5px;" onchange="changeFolderSort(this.value)" title="เรียงลำดับโฟลเดอร์">
+                        <option value="newest">เรียงโฟลเดอร์: ไฟล์ใหม่สุด</option>
+                        <option value="name">เรียงโฟลเดอร์: ชื่อ A-Z / Set</option>
+                        <option value="oldest">เรียงโฟลเดอร์: ไฟล์เก่าสุด</option>
+                        <option value="count">เรียงโฟลเดอร์: จำนวนเรื่องมากสุด</option>
+                    </select>
+
+                    <button id="btn-toggle-folders" class="btn btn-sm btn-primary" style="height:28px; padding:0 12px; font-size:12px; display:inline-flex; align-items:center; gap:5px;" onclick="toggleFolderGridVisibility()">
+                        <svg id="folder-toggle-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="transition: transform 0.25s ease;">
+                            <polyline points="6 9 12 15 18 9"></polyline>
+                        </svg>
+                        <span id="toggle-folders-label">เปิดดูโฟลเดอร์</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Visual Folder Cards Grid (Collapsed by default) -->
+            <div id="folders-grid-wrapper" style="display: none;">
+                <div id="folders-grid" class="folders-grid"></div>
+            </div>
+        </section>
+
+        <!-- Catalog Filter & Sort Bar -->
+        <section id="movies-section">
+            <div class="catalog-toolbar">
+                <div class="filter-pills">
+                    <button class="filter-btn active" data-filter="all">ทั้งหมด</button>
+                    <button class="filter-btn" data-filter="sub_thai">ซับไทย</button>
+                    <button class="filter-btn" data-filter="uncensored">ลบเซ็นเซอร์</button>
+                    <button class="filter-btn" data-filter="4k">4K</button>
+                    <button class="filter-btn" data-filter="1080p">1080p FHD</button>
+                    <button class="filter-btn" data-filter="720p">720p HD</button>
+                    <button class="filter-btn" data-filter="favorites">รายการโปรด</button>
+                    <button class="filter-btn" data-filter="saved" title="คลิปที่บันทึกไว้ดูทีหลัง (เหมือน Save บน IG)">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:3px; vertical-align:-1px;"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg>
+                        <span>ไว้ดูทีหลัง</span>
+                        <span id="filter-saved-count" class="badge-count" style="display:none; font-size:10px; padding:1px 5px; margin-left:4px; background:var(--accent-soft); border-radius:99px;">0</span>
+                    </button>
+                    <button class="filter-btn" data-filter="history">ดูต่อจากเดิม</button>
+                    <button class="filter-btn" data-filter="playlists" title="เพลย์ลิสต์ส่วนตัวที่สร้างไว้">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="margin-right:3px; vertical-align:-1px;"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><circle cx="4" cy="6" r="1"></circle><circle cx="4" cy="12" r="1"></circle><circle cx="4" cy="18" r="1"></circle></svg>
+                        <span>เพลย์ลิสต์</span>
+                    </button>
+                </div>
+
+                <div class="toolbar-right">
+                    <!-- Clear History Action Button (Only visible on history filter) -->
+                    <button id="btn-clear-history" class="btn btn-sm btn-danger" style="display:none;" onclick="confirmClearAllHistory()" title="ล้างประวัติการรับชมทั้งหมด">
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                        <span>ล้างประวัติทั้งหมด</span>
+                    </button>
+
+                    <!-- Active Playlist Indicator Chip -->
+                    <div id="active-playlist-badge" style="display:none; align-items:center; gap:6px; background:var(--accent-soft); border:1px solid var(--accent); color:#fff; padding:4px 10px; border-radius:var(--radius-sm); font-size:12px; font-weight:500;">
+                        <span>📋</span>
+                        <span id="active-playlist-text"></span>
+                        <button onclick="resetPlaylistFilter()" style="background:none; border:none; color:#fff; cursor:pointer; font-size:12px; margin-left:4px;" title="กลับไปดูหนังทั้งหมด">✕</button>
+                    </div>
+                    <!-- Active Actress Indicator Chip -->
+                    <div id="active-actress-badge" style="display:none; align-items:center; gap:6px; background:var(--accent-soft); border:1px solid var(--accent); color:#fff; padding:4px 10px; border-radius:var(--radius-sm); font-size:12px; font-weight:500;">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
+                        <span id="active-actress-text"></span>
+                        <button onclick="filterByActress('')" style="background:none; border:none; color:#fff; cursor:pointer; font-size:12px; margin-left:4px;" title="ยกเลิกการกรองนางเอก">✕</button>
+                    </div>
+
+                    <!-- Active Folder Indicator Chip -->
+                    <div id="active-folder-badge" style="display:none; align-items:center; gap:6px; background:var(--accent-soft); border:1px solid var(--accent); color:#fff; padding:4px 10px; border-radius:var(--radius-sm); font-size:12px; font-weight:500;">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+                        <span id="active-folder-text"></span>
+                        <button onclick="selectFolder('')" style="background:none; border:none; color:#fff; cursor:pointer; font-size:12px; margin-left:4px;" title="ยกเลิกการกรองโฟลเดอร์">✕</button>
+                    </div>
+
+                    <select id="collection-select" class="select-control" title="กรองตามหมวดหมู่ / Set">
+                        <option value="">ทุกหมวดหมู่ (All Sets)</option>
+                    </select>
+
+                    <select id="studio-select" class="select-control" title="กรองตามค่ายผู้ผลิต (Studio)">
+                        <option value="">ทุกค่ายหนัง (All Studios)</option>
+                    </select>
+
+                    <select id="rating-select" class="select-control" title="กรองตามคะแนนดาว">
+                        <option value="0">ทุกคะแนน (All Ratings)</option>
+                        <option value="5">★★★★★ (5 ดาว)</option>
+                        <option value="4">★★★★+ (4 ดาวขึ้นไป)</option>
+                        <option value="3">★★★+ (3 ดาวขึ้นไป)</option>
+                    </select>
+
+                    <select id="sort-select" class="select-control" title="เรียงลำดับไฟล์ภาพยนตร์">
+                        <option value="newest">เรียงตาม: ไฟล์ใหม่สุด (Newest)</option>
+                        <option value="oldest">เรียงตาม: ไฟล์เก่าสุด (Oldest)</option>
+                        <option value="code">เรียงตาม: รหัสหนัง (A-Z)</option>
+                        <option value="code_desc">เรียงตาม: รหัสหนัง (Z-A)</option>
+                        <option value="size_desc">เรียงตาม: ขนาดไฟล์ (ใหญ่ → เล็ก)</option>
+                        <option value="size_asc">เรียงตาม: ขนาดไฟล์ (เล็ก → ใหญ่)</option>
+                        <option value="views">เรียงตาม: ยอดเข้าชมสูงสุด</option>
+                        <option value="title">เรียงตาม: ชื่อเรื่อง (ก-ฮ / A-Z)</option>
+                    </select>
+                </div>
+            </div>
+
+            <!-- Loading State -->
+            <div id="loading-indicator" style="text-align: center; padding: 48px 0; display: none;">
+                <span class="spinner"></span>
+                <div style="margin-top: 10px; color: var(--text-muted); font-size: 13px;">กำลังดึงข้อมูลจาก Synology NAS...</div>
+            </div>
+
+            <!-- Movies Grid -->
+            <div id="movies-grid" class="movies-grid"></div>
+
+            <!-- Pagination -->
+            <div id="pagination-container" class="pagination-bar"></div>
+        </section>
+
+    </main>
+
+    <!-- Login Modal (Admin Authentication) -->
+    <div id="login-modal" class="modal-backdrop" onclick="closeLoginModalOnBackdrop(event)">
+        <div class="modal-content-card">
+            <button class="modal-close-btn" onclick="closeLoginModal()">✕</button>
+            <div style="text-align:center; margin-bottom:20px;">
+                <div class="brand-mark" style="margin:0 auto 10px; width:40px; height:24px; font-size:12px;">18+</div>
+                <div style="font-weight:700; font-size:17px; color:#fff;">เข้าสู่ระบบผู้ดูแล (Admin Login)</div>
+                <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">กรุณากรอกรหัสผ่านเพื่อเข้าใช้งานฟังก์ชันจัดการ</div>
+            </div>
+            <div id="modal-login-alert" class="login-alert" style="margin-bottom:14px;"></div>
+            <form id="modal-login-form" onsubmit="submitModalLogin(event)">
+                <div class="form-group" style="margin-bottom:14px;">
+                    <label class="form-label">ชื่อผู้ใช้ (Username):</label>
+                    <input class="form-input" type="text" id="modal-username" placeholder="admin" required autocomplete="username">
+                </div>
+                <div class="form-group" style="margin-bottom:18px;">
+                    <label class="form-label">รหัสผ่าน (Password):</label>
+                    <input class="form-input" type="password" id="modal-password" placeholder="••••••••••••" required autocomplete="current-password">
+                </div>
+                <button type="submit" id="modal-login-btn" class="btn btn-primary" style="width:100%; justify-content:center; padding:11px; font-size:13.5px;">
+                    <span>เข้าสู่ระบบ</span>
+                </button>
+            </form>
+        </div>
+    </div>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-bottom-nav">
+        <button class="mob-nav-item active" onclick="quickMobileNav('all', this)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+            <span>หน้าแรก</span>
+        </button>
+        <button class="mob-nav-item" onclick="openActressHubModal()">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M23 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+            <span>ดารา</span>
+        </button>
+        <button class="mob-nav-item" onclick="scrollToFolderSection(this)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+            <span>โฟลเดอร์</span>
+        </button>
+        <button class="mob-nav-item" onclick="quickMobileNav('favorites', this)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path></svg>
+            <span>รายการโปรด</span>
+        </button>
+        <button class="mob-nav-item" onclick="openPlaylistsModal()">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><circle cx="4" cy="6" r="1"></circle><circle cx="4" cy="12" r="1"></circle><circle cx="4" cy="18" r="1"></circle></svg>
+            <span>เพลย์ลิสต์</span>
+        </button>
+    </nav>
+
+    <!-- ==================== ACTRESS HUB MODAL ==================== -->
+    <div id="actress-hub-modal" class="modal-backdrop" onclick="closeActressHubModalOnBackdrop(event)">
+        <div class="modal-content-card actress-hub-dialog">
+            <div class="modal-header-bar">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span style="font-size:20px;">🌟</span>
+                    <div>
+                        <h2 style="font-size:17px; font-weight:700; color:#fff; margin:0;">ทำเนียบดารา (Actress Directory)</h2>
+                        <div style="font-size:12px; color:var(--text-muted);">เลือกดูผลงานทั้งหมดแยกตามนักแสดง</div>
+                    </div>
+                </div>
+                <button class="modal-close-btn" onclick="closeActressHubModal()">✕</button>
+            </div>
+            
+            <div class="actress-hub-toolbar">
+                <input id="actress-search-input" type="text" class="form-input" placeholder="พิมพ์ชื่อค้นหานักแสดง..." oninput="debounceActressSearch(this.value)">
+                <select id="actress-sort-select" class="select-control" onchange="loadActressHubData(1)">
+                    <option value="count">เรียงตาม: ผลงานมากสุด</option>
+                    <option value="views">เรียงตาม: ยอดดูสูงสุด</option>
+                    <option value="name">เรียงตาม: ชื่อ A-Z</option>
+                </select>
+            </div>
+
+            <div id="actress-hub-grid" class="actress-hub-grid">
+                <!-- Loaded dynamically -->
+            </div>
+
+            <div id="actress-hub-pagination" class="pagination-bar" style="margin-top:14px;"></div>
+        </div>
+    </div>
+
+    <!-- ==================== PLAYLISTS MODAL ==================== -->
+    <div id="playlists-modal" class="modal-backdrop" onclick="closePlaylistsModalOnBackdrop(event)">
+        <div class="modal-content-card playlists-dialog">
+            <div class="modal-header-bar">
+                <div style="display:flex; align-items:center; gap:8px;">
+                    <span style="font-size:20px;">📋</span>
+                    <div>
+                        <h2 style="font-size:17px; font-weight:700; color:#fff; margin:0;">เพลย์ลิสต์ของฉัน (Custom Collections)</h2>
+                        <div style="font-size:12px; color:var(--text-muted);">จัดหมวดหมู่ภาพยนตร์ตามใจชอบ</div>
+                    </div>
+                </div>
+                <button class="modal-close-btn" onclick="closePlaylistsModal()">✕</button>
+            </div>
+
+            <div style="margin-bottom:14px; display:flex; justify-content:space-between; align-items:center;">
+                <span id="playlists-total-count" style="font-size:12px; color:var(--text-muted);">0 เพลย์ลิสต์</span>
+                <button class="btn btn-sm btn-primary" onclick="openCreatePlaylistPrompt()">
+                    <span>+ สร้างเพลย์ลิสต์ใหม่</span>
+                </button>
+            </div>
+
+            <div id="playlists-list-container" class="playlists-grid">
+                <!-- Loaded dynamically -->
+            </div>
+        </div>
+    </div>
+
+    <script src="/static/js/app.js?v={{ asset_v }}"></script>
+</body>
+</html>

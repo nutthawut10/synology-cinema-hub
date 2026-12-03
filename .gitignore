@@ -1,0 +1,30 @@
+# Local secrets & configuration (copy config.example.py -> config.py)
+config.py
+.env
+.env.*
+cookies.txt
+nas_config.json
+
+# Databases & local media caches
+*.db
+*.sqlite
+*.sqlite3
+cache/
+thumbnails/
+hls_cache/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# Internal/OS files
+skill.md
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#0c0e14" />
+  <radialGradient id="glow512" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#e50914" stop-opacity="0.35"/>
+    <stop offset="100%" stop-color="#0c0e14" stop-opacity="0"/>
+  </radialGradient>
+  <circle cx="256" cy="256" r="240" fill="url(#glow512)"/>
+  <rect x="64" y="64" width="384" height="384" rx="72" fill="#141824" stroke="#e50914" stroke-width="10"/>
+  <path d="M208 165 L352 256 L208 347 Z" fill="#e50914"/>
+  <text x="256" y="405" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="900" font-size="42" fill="#f87171" text-anchor="middle" letter-spacing="3">JAV STUDIO</text>
+</svg>

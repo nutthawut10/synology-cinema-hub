@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <rect width="192" height="192" rx="36" fill="#0c0e14" />
+  <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+    <stop offset="0%" stop-color="#e50914" stop-opacity="0.35"/>
+    <stop offset="100%" stop-color="#0c0e14" stop-opacity="0"/>
+  </radialGradient>
+  <circle cx="96" cy="96" r="90" fill="url(#glow)"/>
+  <rect x="24" y="24" width="144" height="144" rx="28" fill="#141824" stroke="#e50914" stroke-width="4"/>
+  <path d="M78 62 L132 96 L78 130 Z" fill="#e50914"/>
+  <text x="96" y="152" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-weight="900" font-size="16" fill="#f87171" text-anchor="middle" letter-spacing="1">JAV HUB</text>
+</svg>
