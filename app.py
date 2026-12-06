@@ -8,6 +8,7 @@ if sys.platform == 'win32':
 
 import os
 import re
+import json
 import time
 import random
 import socket
@@ -15,12 +16,16 @@ import threading
 import base64
 import shutil
 import hashlib
+import tempfile
+import gzip
+import hmac
 from datetime import datetime
 from functools import wraps
 import urllib.parse
+import pymysql
 from flask import (
     Flask, render_template, request, jsonify, Response, send_file,
-    redirect, session, url_for, send_from_directory, make_response
+    redirect, session, send_from_directory, make_response
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -28,25 +33,21 @@ from flask_cors import CORS
 
 from config import (
     SERVER_HOST, SERVER_PORT, SERVER_ALT_PORT, SYNOLOGY_NAS_URL,
-    NAS_MEDIA_PATH, NAS_MEDIA_PATH_UNC, THUMBNAILS_DIR,
-    ADMIN_USERNAME, ADMIN_PASSWORD, SECRET_KEY
+    THUMBNAILS_DIR, ADMIN_USERNAME, ADMIN_PASSWORD, SECRET_KEY
 )
 from database import init_db, get_db, get_setting, set_setting
 from scanner import scan_state, start_scan_async, get_active_media_path, clean_orphaned_movies
 from streamer import (
-    stream_video_range, stream_remux_mp4, hls_manager, HLS_CACHE_DIR,
+    stream_video_range, stream_remux_mp4, hls_manager, sanitize_id, serve_cached_image,
     get_or_generate_thumbnail, capture_frame_to_thumbnail, convert_srt_to_vtt,
     probe_video_duration, extract_preview_frame, extract_embedded_subtitle_vtt
 )
 from nas_connector import nas_manager
 from metadata_fetcher import (
     fetch_metadata_for_code, update_movie_metadata,
-    start_batch_fetch_async, stop_batch_fetch, meta_fetch_state, extract_jav_code
+    start_batch_fetch_async, stop_batch_fetch, meta_fetch_state, get_fetch_state, extract_jav_code
 )
 from auto_scanner import auto_scanner
-
-import gzip
-import hmac
 
 app = Flask(__name__, static_folder='static', template_folder='templates')
 app.secret_key = SECRET_KEY
@@ -78,10 +79,31 @@ def _check_rate_limit(scope):
             _auth_failures.pop(key, None)
         return 0
 
+def safe_int(val, default=1):
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+def format_bytes(num):
+    if num < 1024:
+        return f"{num} B"
+    elif num < 1024 ** 2:
+        return f"{num / 1024:.1f} KB"
+    elif num < 1024 ** 3:
+        return f"{num / (1024 ** 2):.1f} MB"
+    elif num < 1024 ** 4:
+        return f"{num / (1024 ** 3):.2f} GB"
+    return f"{num / (1024 ** 4):.2f} TB"
+
 def _record_auth_failure(scope):
     key = f"{scope}:{_get_client_ip()}"
     now = time.time()
     with _auth_lock:
+        if len(_auth_failures) > 1000:
+            expired = [k for k, v in _auth_failures.items() if now - v["first_ts"] > 300 and v["lock_until"] <= now]
+            for k in expired:
+                _auth_failures.pop(k, None)
         rec = _auth_failures.get(key)
         if not rec or (now - rec["first_ts"] > 300):
             rec = {"count": 1, "first_ts": now, "lock_until": 0.0}
@@ -128,14 +150,12 @@ def is_admin():
 def log_security_event(event_type, username='', detail=''):
     try:
         ip = _get_client_ip()
-        conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute(
-            "INSERT INTO security_audit_logs (event_type, username, ip_address, detail) VALUES (?, ?, ?, ?)",
-            (str(event_type)[:64], str(username or '')[:100], str(ip or '')[:64], str(detail or '')[:500])
-        )
-        conn.commit()
-        conn.close()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO security_audit_logs (event_type, username, ip_address, detail) VALUES (?, ?, ?, ?)",
+                (str(event_type)[:64], str(username or '')[:100], str(ip or '')[:64], str(detail or '')[:500])
+            )
     except Exception:
         pass
 
@@ -376,45 +396,42 @@ def root_service_worker():
 
 @app.route('/player/<movie_id>')
 def player_page(movie_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        return redirect('/')
-    movie = dict(row)
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+        if not row:
+            return redirect('/')
+        movie = dict(row)
 
-    # Probe and cache video duration asynchronously if not yet stored
-    if not movie.get("duration_sec") or float(movie.get("duration_sec") or 0) <= 0:
-        probe_duration_async(movie_id, movie.get("file_path"))
+        # Probe and cache video duration asynchronously if not yet stored
+        if not movie.get("duration_sec") or float(movie.get("duration_sec") or 0) <= 0:
+            probe_duration_async(movie_id, movie.get("file_path"))
 
-    # Increment view counter
-    cursor.execute("UPDATE movies SET views = COALESCE(views, 0) + 1 WHERE id = ?", (movie_id,))
-    conn.commit()
+        # Increment view counter
+        cursor.execute("UPDATE movies SET views = COALESCE(views, 0) + 1 WHERE id = ?", (movie_id,))
 
-    uid = get_current_user_id()
-    cursor.execute("SELECT h.`current_time`, h.duration, h.percent FROM watch_history h WHERE h.user_id = ? AND h.movie_id = ?", (uid, movie_id))
-    hist = cursor.fetchone()
-    if hist:
-        hp = dict(hist)
-        try:
-            hp["current_time"] = float(hp.get("current_time") or 0)
-        except (ValueError, TypeError):
-            hp["current_time"] = 0.0
-        movie["watch_progress"] = hp
-    else:
-        movie["watch_progress"] = None
+        uid = get_current_user_id()
+        cursor.execute("SELECT h.`current_time`, h.duration, h.percent FROM watch_history h WHERE h.user_id = ? AND h.movie_id = ?", (uid, movie_id))
+        hist = cursor.fetchone()
+        if hist:
+            hp = dict(hist)
+            try:
+                hp["current_time"] = float(hp.get("current_time") or 0)
+            except (ValueError, TypeError):
+                hp["current_time"] = 0.0
+            movie["watch_progress"] = hp
+        else:
+            movie["watch_progress"] = None
 
-    cursor.execute("SELECT 1 FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    movie["is_favorite"] = bool(cursor.fetchone())
+        cursor.execute("SELECT 1 FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+        movie["is_favorite"] = bool(cursor.fetchone())
 
-    cursor.execute("SELECT 1 FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    movie["is_saved"] = bool(cursor.fetchone())
+        cursor.execute("SELECT 1 FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+        movie["is_saved"] = bool(cursor.fetchone())
 
-    movie["variants"] = get_movie_variants(cursor, movie.get('code'), movie_id)
+        movie["variants"] = get_movie_variants(cursor, movie.get('code'), movie_id)
 
-    conn.close()
     cfg = nas_manager.get_config()
     return render_template('player.html', movie=movie, synology_url=nas_manager.get_base_url(cfg))
 
@@ -462,56 +479,59 @@ def api_auth_login():
     if wait_sec > 0:
         return jsonify({"success": False, "error": f"ลองผิดพลาดหลายครั้ง กรุณารอ {wait_sec} วินาทีแล้วลองใหม่"}), 429
     data = request.get_json(silent=True) or {}
-    username = (data.get('username') or '').strip()
-    password = data.get('password') or ''
+    username = str(data.get('username') or '').strip()
+    password = str(data.get('password') or '')
     if not username or not password:
         return jsonify({"success": False, "error": "กรุณากรอกชื่อผู้ใช้และรหัสผ่าน"}), 400
 
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT id, username, password_hash, display_name, role, avatar_color, is_active FROM users WHERE username = ?",
-        (username,)
-    )
-    user = cursor.fetchone()
-
-    valid = False
-    if user:
-        valid = check_password_hash(user['password_hash'], password)
-    elif hmac.compare_digest(username.encode('utf-8'), ADMIN_USERNAME.encode('utf-8')) and hmac.compare_digest(password.encode('utf-8'), ADMIN_PASSWORD.encode('utf-8')):
-        # Bootstrap fallback if admin row is missing
-        pw_hash = generate_password_hash(ADMIN_PASSWORD)
+    with get_db() as conn:
+        cursor = conn.cursor()
         cursor.execute(
-            "INSERT INTO users (username, password_hash, display_name, role, avatar_color, is_active) VALUES (?, ?, ?, 'admin', '#e11d48', 1)",
-            (ADMIN_USERNAME, pw_hash, ADMIN_USERNAME)
+            "SELECT id, username, password_hash, display_name, role, avatar_color, is_active FROM users WHERE username = ?",
+            (username,)
         )
-        conn.commit()
-        cursor.execute("SELECT id, username, password_hash, display_name, role, avatar_color, is_active FROM users WHERE username = ?", (ADMIN_USERNAME,))
         user = cursor.fetchone()
-        valid = True
 
-    if valid and user:
-        if not int(user.get('is_active') or 0):
-            conn.close()
-            log_security_event('LOGIN_BLOCKED', username, 'account disabled')
-            return jsonify({"success": False, "error": "บัญชีนี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ"}), 403
-        cursor.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?", (user['id'],))
-        conn.commit()
-        conn.close()
+        valid = False
+        if user:
+            try:
+                valid = check_password_hash(user['password_hash'] or '', password)
+            except Exception:
+                valid = False
+        elif hmac.compare_digest(username.encode('utf-8'), ADMIN_USERNAME.encode('utf-8')) and hmac.compare_digest(password.encode('utf-8'), ADMIN_PASSWORD.encode('utf-8')):
+            # Bootstrap fallback if admin row is missing
+            pw_hash = generate_password_hash(ADMIN_PASSWORD)
+            cursor.execute(
+                "INSERT INTO users (username, password_hash, display_name, role, avatar_color, is_active) VALUES (?, ?, ?, 'admin', '#e11d48', 1)",
+                (ADMIN_USERNAME, pw_hash, ADMIN_USERNAME)
+            )
+            cursor.execute("SELECT id, username, password_hash, display_name, role, avatar_color, is_active FROM users WHERE username = ?", (ADMIN_USERNAME,))
+            user = cursor.fetchone()
+            valid = True
+
+        if valid and user:
+            if not int(user.get('is_active') or 0):
+                log_security_event('LOGIN_BLOCKED', username, 'account disabled')
+                return jsonify({"success": False, "error": "บัญชีนี้ถูกระงับการใช้งาน กรุณาติดต่อผู้ดูแลระบบ"}), 403
+            cursor.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = ?", (user['id'],))
+            user_dict = dict(user)
+        else:
+            user_dict = None
+
+    if user_dict:
         _reset_auth_failures('login')
-        _set_user_session(user)
-        log_security_event('LOGIN_SUCCESS', user['username'], f"role={user['role']}")
+        _set_user_session(user_dict)
+        log_security_event('LOGIN_SUCCESS', user_dict['username'], f"role={user_dict['role']}")
         return jsonify({
             "success": True,
-            "user_id": int(user['id']),
-            "username": user['username'],
-            "display_name": user.get('display_name') or user['username'],
-            "role": user.get('role') or 'user',
-            "avatar_color": user.get('avatar_color') or '#e11d48',
-            "is_admin": (user.get('role') == 'admin')
+            "user_id": int(user_dict['id']),
+            "username": user_dict['username'],
+            "display_name": user_dict.get('display_name') or user_dict['username'],
+            "role": user_dict.get('role') or 'user',
+            "avatar_color": user_dict.get('avatar_color') or '#e11d48',
+            "is_admin": (user_dict.get('role') == 'admin')
         })
 
-    conn.close()
     _record_auth_failure('login')
     log_security_event('LOGIN_FAILED', username, 'invalid credentials')
     return jsonify({"success": False, "error": "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง"}), 401
@@ -523,9 +543,9 @@ def api_auth_register():
         return jsonify({"success": False, "error": f"ทำรายการบ่อยเกินไป กรุณารอ {wait_sec} วินาที"}), 429
 
     data = request.get_json(silent=True) or {}
-    username = (data.get('username') or '').strip()
-    password = data.get('password') or ''
-    display_name = (data.get('display_name') or '').strip() or username
+    username = str(data.get('username') or '').strip()
+    password = str(data.get('password') or '')
+    display_name = str(data.get('display_name') or '').strip() or username
 
     if not re.match(r'^[a-zA-Z0-9_.-]{3,32}$', username):
         return jsonify({"success": False, "error": "ชื่อผู้ใช้ต้องมี 3-32 ตัวอักษร (a-z, 0-9, _, ., -)"}), 400
@@ -534,24 +554,25 @@ def api_auth_register():
     if len(display_name) > 50:
         display_name = display_name[:50]
 
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM users WHERE username = ?", (username,))
-    if cursor.fetchone():
-        conn.close()
-        _record_auth_failure('register')
-        return jsonify({"success": False, "error": "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว"}), 409
-
     pw_hash = generate_password_hash(password)
     avatar_color = random.choice(_AVATAR_COLORS)
-    cursor.execute(
-        "INSERT INTO users (username, password_hash, display_name, role, avatar_color, is_active, last_login) VALUES (?, ?, ?, 'user', ?, 1, CURRENT_TIMESTAMP)",
-        (username, pw_hash, display_name, avatar_color)
-    )
-    conn.commit()
-    cursor.execute("SELECT id, username, display_name, role, avatar_color, is_active FROM users WHERE username = ?", (username,))
-    user = cursor.fetchone()
-    conn.close()
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id FROM users WHERE username = ?", (username,))
+            if cursor.fetchone():
+                _record_auth_failure('register')
+                return jsonify({"success": False, "error": "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว"}), 409
+
+            cursor.execute(
+                "INSERT INTO users (username, password_hash, display_name, role, avatar_color, is_active, last_login) VALUES (?, ?, ?, 'user', ?, 1, CURRENT_TIMESTAMP)",
+                (username, pw_hash, display_name, avatar_color)
+            )
+            cursor.execute("SELECT id, username, display_name, role, avatar_color, is_active FROM users WHERE username = ?", (username,))
+            user = dict(cursor.fetchone())
+    except pymysql.IntegrityError:
+        _record_auth_failure('register')
+        return jsonify({"success": False, "error": "ชื่อผู้ใช้นี้ถูกใช้งานแล้ว"}), 409
 
     _reset_auth_failures('register')
     _set_user_session(user)
@@ -590,67 +611,69 @@ def api_auth_profile():
     if not is_logged_in():
         return jsonify({"success": False, "error": "กรุณาเข้าสู่ระบบก่อน"}), 401
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
     if request.method == 'GET':
-        cursor.execute("SELECT id, username, display_name, role, avatar_color, created_at, last_login FROM users WHERE id = ?", (uid,))
-        user = cursor.fetchone()
-        conn.close()
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, username, display_name, role, avatar_color, created_at, last_login FROM users WHERE id = ?", (uid,))
+            user = cursor.fetchone()
+        finally:
+            conn.close()
         if not user:
             return jsonify({"success": False, "error": "ไม่พบข้อมูลผู้ใช้"}), 404
         return jsonify({"success": True, "profile": dict(user)})
 
     data = request.get_json(silent=True) or {}
-    display_name = (data.get('display_name') or '').strip()
-    avatar_color = (data.get('avatar_color') or '').strip()
-    if display_name:
-        display_name = display_name[:50]
-        cursor.execute("UPDATE users SET display_name = ? WHERE id = ?", (display_name, uid))
-        session['display_name'] = display_name
-    if avatar_color in _AVATAR_COLORS:
-        cursor.execute("UPDATE users SET avatar_color = ? WHERE id = ?", (avatar_color, uid))
-        session['avatar_color'] = avatar_color
-    conn.commit()
-    conn.close()
+    display_name = str(data.get('display_name') or '').strip()
+    avatar_color = str(data.get('avatar_color') or '').strip()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        if display_name:
+            display_name = display_name[:50]
+            cursor.execute("UPDATE users SET display_name = ? WHERE id = ?", (display_name, uid))
+            session['display_name'] = display_name
+        if avatar_color in _AVATAR_COLORS:
+            cursor.execute("UPDATE users SET avatar_color = ? WHERE id = ?", (avatar_color, uid))
+            session['avatar_color'] = avatar_color
     return jsonify({"success": True, "display_name": session.get('display_name'), "avatar_color": session.get('avatar_color')})
 
 @app.route('/api/admin/users', methods=['GET'])
 @admin_required
 def api_admin_users():
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-        SELECT u.id, u.username, u.display_name, u.role, u.avatar_color, u.is_active, u.created_at, u.last_login,
-               (SELECT COUNT(*) FROM favorites f WHERE f.user_id = u.id) as fav_count,
-               (SELECT COUNT(*) FROM watch_history h WHERE h.user_id = u.id) as hist_count,
-               (SELECT COUNT(*) FROM playlists p WHERE p.user_id = u.id) as playlist_count
-        FROM users u
-        ORDER BY u.id ASC
-    """)
-    users = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT u.id, u.username, u.display_name, u.role, u.avatar_color, u.is_active, u.created_at, u.last_login,
+                   (SELECT COUNT(*) FROM favorites f WHERE f.user_id = u.id) as fav_count,
+                   (SELECT COUNT(*) FROM watch_history h WHERE h.user_id = u.id) as hist_count,
+                   (SELECT COUNT(*) FROM playlists p WHERE p.user_id = u.id) as playlist_count
+            FROM users u
+            ORDER BY u.id ASC
+        """)
+        users = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     return jsonify({"success": True, "users": users})
 
 @app.route('/api/admin/users/<int:uid>/role', methods=['POST'])
 @admin_required
 def api_admin_user_role(uid):
     data = request.get_json(silent=True) or {}
-    new_role = (data.get('role') or '').strip().lower()
+    new_role = str(data.get('role') or '').strip().lower()
     if new_role not in ('admin', 'user'):
         return jsonify({"success": False, "error": "Role ไม่ถูกต้อง (admin หรือ user)"}), 400
     if uid == get_current_user_id() and new_role != 'admin':
         return jsonify({"success": False, "error": "ไม่สามารถลดสิทธิ์บัญชีที่กำลังใช้งานอยู่ได้"}), 400
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT username FROM users WHERE id = ?", (uid,))
-    target = cursor.fetchone()
-    if not target:
-        conn.close()
-        return jsonify({"success": False, "error": "ไม่พบผู้ใช้"}), 404
-    cursor.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, uid))
-    conn.commit()
-    conn.close()
-    log_security_event('ROLE_CHANGE', session.get('username', ''), f"target={target['username']} role={new_role}")
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT username FROM users WHERE id = ?", (uid,))
+        target = cursor.fetchone()
+        if not target:
+            return jsonify({"success": False, "error": "ไม่พบผู้ใช้"}), 404
+        cursor.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, uid))
+        target_name = target['username']
+    log_security_event('ROLE_CHANGE', session.get('username', ''), f"target={target_name} role={new_role}")
     return jsonify({"success": True, "role": new_role})
 
 @app.route('/api/admin/users/<int:uid>/toggle-active', methods=['POST'])
@@ -658,18 +681,16 @@ def api_admin_user_role(uid):
 def api_admin_user_toggle_active(uid):
     if uid == get_current_user_id():
         return jsonify({"success": False, "error": "ไม่สามารถระงับบัญชีที่กำลังใช้งานอยู่ได้"}), 400
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT username, is_active FROM users WHERE id = ?", (uid,))
-    target = cursor.fetchone()
-    if not target:
-        conn.close()
-        return jsonify({"success": False, "error": "ไม่พบผู้ใช้"}), 404
-    new_active = 0 if int(target['is_active'] or 0) else 1
-    cursor.execute("UPDATE users SET is_active = ? WHERE id = ?", (new_active, uid))
-    conn.commit()
-    conn.close()
-    log_security_event('USER_STATUS_CHANGE', session.get('username', ''), f"target={target['username']} is_active={new_active}")
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT username, is_active FROM users WHERE id = ?", (uid,))
+        target = cursor.fetchone()
+        if not target:
+            return jsonify({"success": False, "error": "ไม่พบผู้ใช้"}), 404
+        new_active = 0 if int(target['is_active'] or 0) else 1
+        cursor.execute("UPDATE users SET is_active = ? WHERE id = ?", (new_active, uid))
+        target_name = target['username']
+    log_security_event('USER_STATUS_CHANGE', session.get('username', ''), f"target={target_name} is_active={new_active}")
     return jsonify({"success": True, "is_active": new_active})
 
 @app.route('/api/admin/audit-logs', methods=['GET'])
@@ -677,11 +698,32 @@ def api_admin_user_toggle_active(uid):
 def api_admin_audit_logs():
     limit = min(200, max(10, safe_int(request.args.get('limit'), 50)))
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, event_type, username, ip_address, detail, created_at FROM security_audit_logs ORDER BY id DESC LIMIT ?", (limit,))
-    logs = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, event_type, username, ip_address, detail, created_at FROM security_audit_logs ORDER BY id DESC LIMIT ?", (limit,))
+        logs = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     return jsonify({"success": True, "logs": logs})
+
+_pin_cache_lock = threading.Lock()
+_pin_cache = {"ts": 0.0, "val": None}
+
+def _get_viewer_pin():
+    now = time.time()
+    with _pin_cache_lock:
+        if _pin_cache["val"] is not None and (now - _pin_cache["ts"]) < 30.0:
+            return _pin_cache["val"]
+    val = (get_setting('viewer_pin', '') or '').strip()
+    with _pin_cache_lock:
+        _pin_cache["val"] = val
+        _pin_cache["ts"] = now
+    return val
+
+def _invalidate_viewer_pin_cache():
+    with _pin_cache_lock:
+        _pin_cache["val"] = None
+        _pin_cache["ts"] = 0.0
 
 @app.before_request
 def check_viewer_privacy_pin():
@@ -689,18 +731,19 @@ def check_viewer_privacy_pin():
     exempt_prefixes = ('/static/', '/pin', '/login', '/logout', '/admin', '/api/auth/', '/api/privacy/', '/manifest.json', '/sw.js')
     if path.startswith(exempt_prefixes):
         return None
-    pin = (get_setting('viewer_pin', '') or '').strip()
+    pin = _get_viewer_pin()
     if not pin:
         return None
     if is_admin() or session.get('viewer_unlocked') is True:
         return None
     if path.startswith('/api/') or path.startswith('/stream/') or path.startswith('/hls/'):
         return jsonify({"error": "กรุณาปลดล็อก PIN ก่อนเข้าใช้งาน", "pin_required": True}), 401
-    return redirect(f"/pin?next={request.full_path.rstrip('?')}")
+    next_q = urllib.parse.quote(request.full_path.rstrip('?'))
+    return redirect(f"/pin?next={next_q}")
 
 @app.route('/pin')
 def pin_lock_page():
-    pin = (get_setting('viewer_pin', '') or '').strip()
+    pin = _get_viewer_pin()
     if not pin or is_admin() or session.get('viewer_unlocked') is True:
         return redirect('/')
     return render_template('pin.html')
@@ -712,7 +755,7 @@ def api_privacy_unlock():
         return jsonify({"success": False, "error": f"กรอก PIN ผิดหลายครั้ง กรุณารอ {wait_sec} วินาทีแล้วลองใหม่"}), 429
     data = request.get_json(silent=True) or {}
     entered = str(data.get('pin', '')).strip()
-    expected = (get_setting('viewer_pin', '') or '').strip()
+    expected = _get_viewer_pin()
     if not expected or hmac.compare_digest(entered.encode('utf-8'), expected.encode('utf-8')):
         _reset_auth_failures('pin')
         session['viewer_unlocked'] = True
@@ -729,13 +772,14 @@ def api_privacy_lock():
 @admin_required
 def api_admin_privacy_pin():
     if request.method == 'GET':
-        pin = (get_setting('viewer_pin', '') or '').strip()
+        pin = _get_viewer_pin()
         return jsonify({"enabled": bool(pin), "pin_length": len(pin)})
     data = request.get_json(silent=True) or {}
     new_pin = str(data.get('pin', '')).strip()
     if new_pin and (not new_pin.isdigit() or len(new_pin) < 4 or len(new_pin) > 8):
         return jsonify({"success": False, "error": "PIN ต้องเป็นตัวเลข 4-8 หลัก"}), 400
     set_setting('viewer_pin', new_pin)
+    _invalidate_viewer_pin_cache()
     if not new_pin:
         session['viewer_unlocked'] = True
     return jsonify({"success": True, "enabled": bool(new_pin), "message": "เปิดใช้งานล็อกรหัส PIN หน้าเว็บแล้ว" if new_pin else "ปิดระบบล็อก PIN หน้าเว็บแล้ว"})
@@ -763,46 +807,48 @@ def api_stats():
             return jsonify(cached_stat["data"])
 
     conn = get_db()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
 
-    cursor.execute("""
-    SELECT COUNT(*) as total,
-           COALESCE(SUM(file_size), 0) as total_size,
-           COUNT(DISTINCT CASE WHEN actress != 'Unknown Actress' THEN actress END) as total_actresses,
-           COALESCE(SUM(CASE WHEN has_sub_thai = 1 THEN 1 ELSE 0 END), 0) as total_sub_thai,
-           COALESCE(SUM(CASE WHEN is_uncensored = 1 THEN 1 ELSE 0 END), 0) as total_uncensored
-    FROM movies
-    WHERE is_hidden = 0
-    """)
-    row = cursor.fetchone() or {}
-    total_movies = int(row.get('total') or 0)
-    total_bytes = int(row.get('total_size') or 0)
-    total_actresses = int(row.get('total_actresses') or 0)
-    total_sub_thai = int(row.get('total_sub_thai') or 0)
-    total_uncensored = int(row.get('total_uncensored') or 0)
+        cursor.execute("""
+        SELECT COUNT(*) as total,
+               COALESCE(SUM(file_size), 0) as total_size,
+               COUNT(DISTINCT CASE WHEN actress != 'Unknown Actress' THEN actress END) as total_actresses,
+               COALESCE(SUM(CASE WHEN has_sub_thai = 1 THEN 1 ELSE 0 END), 0) as total_sub_thai,
+               COALESCE(SUM(CASE WHEN is_uncensored = 1 THEN 1 ELSE 0 END), 0) as total_uncensored
+        FROM movies
+        WHERE is_hidden = 0
+        """)
+        row = cursor.fetchone() or {}
+        total_movies = int(row.get('total') or 0)
+        total_bytes = int(row.get('total_size') or 0)
+        total_actresses = int(row.get('total_actresses') or 0)
+        total_sub_thai = int(row.get('total_sub_thai') or 0)
+        total_uncensored = int(row.get('total_uncensored') or 0)
 
-    total_gb = round(total_bytes / (1024 ** 3), 1)
-    total_tb = round(total_bytes / (1024 ** 4), 2)
+        total_gb = round(total_bytes / (1024 ** 3), 1)
+        total_tb = round(total_bytes / (1024 ** 4), 2)
 
-    cursor.execute("""
-    SELECT
-        (SELECT COUNT(*) FROM favorites WHERE user_id = ?) as total_favorites,
-        (SELECT COUNT(*) FROM saved_clips WHERE user_id = ?) as total_saved,
-        (SELECT COUNT(*) FROM watch_history WHERE user_id = ? AND percent > 2) as total_history
-    """, (uid, uid, uid))
-    cnt_row = cursor.fetchone() or {}
-    total_favorites = int(cnt_row.get('total_favorites') or 0)
-    total_saved = int(cnt_row.get('total_saved') or 0)
-    total_history = int(cnt_row.get('total_history') or 0)
+        cursor.execute("""
+        SELECT
+            (SELECT COUNT(*) FROM favorites WHERE user_id = ?) as total_favorites,
+            (SELECT COUNT(*) FROM saved_clips WHERE user_id = ?) as total_saved,
+            (SELECT COUNT(*) FROM watch_history WHERE user_id = ? AND percent > 2) as total_history
+        """, (uid, uid, uid))
+        cnt_row = cursor.fetchone() or {}
+        total_favorites = int(cnt_row.get('total_favorites') or 0)
+        total_saved = int(cnt_row.get('total_saved') or 0)
+        total_history = int(cnt_row.get('total_history') or 0)
 
-    cursor.execute("SELECT extension, COUNT(*) as count FROM movies GROUP BY extension ORDER BY count DESC")
-    formats = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT extension, COUNT(*) as count FROM movies GROUP BY extension ORDER BY count DESC")
+        formats = [dict(r) for r in cursor.fetchall()]
 
-    cursor.execute("SELECT quality, COUNT(*) as count FROM movies GROUP BY quality ORDER BY count DESC")
-    qualities = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT quality, COUNT(*) as count FROM movies GROUP BY quality ORDER BY count DESC")
+        qualities = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
 
     last_scan = get_setting('last_scan_time', 'Never')
-    conn.close()
 
     storage = nas_manager.get_storage_usage()
 
@@ -830,17 +876,6 @@ def api_stats():
 
 # ==================== MOVIES & CATALOG API ====================
 
-def format_bytes(num):
-    if num < 1024:
-        return f"{num} B"
-    elif num < 1024 ** 2:
-        return f"{num / 1024:.1f} KB"
-    elif num < 1024 ** 3:
-        return f"{num / (1024 ** 2):.1f} MB"
-    elif num < 1024 ** 4:
-        return f"{num / (1024 ** 3):.2f} GB"
-    return f"{num / (1024 ** 4):.2f} TB"
-
 @app.route('/api/folders')
 def api_folders():
     """
@@ -859,21 +894,23 @@ def api_folders():
             return jsonify(cached["data"])
 
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-    SELECT m.*,
-           CASE WHEN f.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
-           CASE WHEN s.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_saved,
-           COALESCE(h.percent, 0) as watch_percent
-    FROM movies m
-    LEFT JOIN favorites f ON m.id = f.movie_id AND f.user_id = ?
-    LEFT JOIN saved_clips s ON m.id = s.movie_id AND s.user_id = ?
-    LEFT JOIN watch_history h ON m.id = h.movie_id AND h.user_id = ?
-    WHERE COALESCE(m.is_hidden, 0) = 0
-    ORDER BY COALESCE(m.file_mtime, 0) DESC, m.code ASC
-    """, (uid, uid, uid))
-    all_rows = cursor.fetchall()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+        SELECT m.*,
+               CASE WHEN f.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
+               CASE WHEN s.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_saved,
+               COALESCE(h.percent, 0) as watch_percent
+        FROM movies m
+        LEFT JOIN favorites f ON m.id = f.movie_id AND f.user_id = ?
+        LEFT JOIN saved_clips s ON m.id = s.movie_id AND s.user_id = ?
+        LEFT JOIN watch_history h ON m.id = h.movie_id AND h.user_id = ?
+        WHERE COALESCE(m.is_hidden, 0) = 0
+        ORDER BY COALESCE(m.file_mtime, 0) DESC, m.code ASC
+        """, (uid, uid, uid))
+        all_rows = cursor.fetchall()
+    finally:
+        conn.close()
 
     subfolders_map = {}
     direct_movies = []
@@ -963,7 +1000,6 @@ def api_folders():
             "latest_date": info["latest_date"]
         })
 
-    import re
     def natural_name_key(item):
         n = item["name"].lower()
         m = re.match(r'^set\s*(\d+)$', n)
@@ -1010,12 +1046,6 @@ def api_folders():
         _folders_cache[cache_key] = {"ts": time.time(), "data": folder_payload}
     return jsonify(folder_payload)
 
-def safe_int(val, default=1):
-    try:
-        return int(val)
-    except (ValueError, TypeError):
-        return default
-
 @app.route('/api/movies')
 def api_movies():
     search = request.args.get('search', '').strip()
@@ -1031,7 +1061,7 @@ def api_movies():
     saved_only = request.args.get('saved', '').strip()
     history_only = request.args.get('history', '').strip()
     playlist_id = request.args.get('playlist', '').strip()
-    include_hidden = request.args.get('include_hidden', '0') == '1'
+    include_hidden = (request.args.get('include_hidden', '0') == '1') and is_admin()
     sort_by = request.args.get('sort', 'newest')
     page = max(1, safe_int(request.args.get('page'), 1))
     per_page = min(100, max(6, safe_int(request.args.get('per_page'), 24)))
@@ -1107,18 +1137,14 @@ def api_movies():
         query += " AND h.movie_id IS NOT NULL AND h.percent > 1"
 
     if playlist_id:
-        query += " AND m.id IN (SELECT movie_id FROM playlist_movies WHERE playlist_id = ?)"
-        params.append(playlist_id)
+        query += " AND m.id IN (SELECT pm.movie_id FROM playlist_movies pm JOIN playlists p ON pm.playlist_id = p.id WHERE pm.playlist_id = ? AND p.user_id = ?)"
+        params.extend([playlist_id, uid])
         
     # If grouped_by_code is requested (default: true for catalog browsing)
     group_by_code = (request.args.get('group', '1') == '1') and not playlist_id
 
-    conn = get_db()
-    cursor = conn.cursor()
-
     if group_by_code and not folder_path:
         # Group duplicates under the same JAV code so only 1 primary card appears on grid
-        base_filter = query.replace("SELECT m.*,", "SELECT m.id,")
         grouped_query = f"""
         WITH filtered_movies AS (
             {query}
@@ -1159,9 +1185,6 @@ def api_movies():
     else:
         count_query = f"SELECT COUNT(*) FROM ({query}) AS sub"
         main_query = query
-    
-    cursor.execute(count_query, params)
-    total_count = cursor.fetchone()[0]
 
     if saved_only == '1' and sort_by == 'newest':
         main_query += " ORDER BY saved_at DESC"
@@ -1186,11 +1209,18 @@ def api_movies():
         
     offset = (page - 1) * per_page
     main_query += " LIMIT ? OFFSET ?"
-    params.extend([per_page, offset])
-    
-    cursor.execute(main_query, params)
-    movies = [dict(row) for row in cursor.fetchall()]
-    conn.close()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(count_query, params)
+        cnt_row = cursor.fetchone()
+        total_count = int(cnt_row[0]) if cnt_row else 0
+
+        cursor.execute(main_query, params + [per_page, offset])
+        movies = [dict(row) for row in cursor.fetchall()]
+    finally:
+        conn.close()
     
     total_pages = max(1, (total_count + per_page - 1) // per_page)
     
@@ -1220,10 +1250,12 @@ def api_movies_random():
         where.append("is_uncensored = 1")
 
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(f"SELECT id, code, title, actress FROM movies WHERE {' AND '.join(where)} ORDER BY RAND() LIMIT 1", params)
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT id, code, title, actress FROM movies WHERE {' AND '.join(where)} ORDER BY RAND() LIMIT 1", params)
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     if not row:
         return jsonify({"success": False, "error": "ไม่พบภาพยนตร์ที่ตรงเงื่อนไข"}), 404
     return jsonify({"success": True, "movie": dict(row)})
@@ -1232,101 +1264,101 @@ def api_movies_random():
 def api_movie_detail(movie_id):
     uid = get_current_user_id()
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        return jsonify({"error": "Movie not found"}), 404
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+        if not row:
+            return jsonify({"error": "Movie not found"}), 404
+            
+        movie = dict(row)
+
+        if not movie.get("duration_sec") or float(movie.get("duration_sec") or 0) <= 0:
+            probe_duration_async(movie_id, movie.get("file_path"))
         
-    movie = dict(row)
+        cursor.execute("SELECT 1 FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+        movie["is_favorite"] = bool(cursor.fetchone())
 
-    if not movie.get("duration_sec") or float(movie.get("duration_sec") or 0) <= 0:
-        probe_duration_async(movie_id, movie.get("file_path"))
-    
-    cursor.execute("SELECT 1 FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    movie["is_favorite"] = bool(cursor.fetchone())
+        cursor.execute("SELECT 1 FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+        movie["is_saved"] = bool(cursor.fetchone())
+        
+        cursor.execute("SELECT h.`current_time`, h.duration, h.percent FROM watch_history h WHERE h.user_id = ? AND h.movie_id = ?", (uid, movie_id))
+        hist = cursor.fetchone()
+        if hist:
+            hp = dict(hist)
+            try:
+                hp["current_time"] = float(hp.get("current_time") or 0)
+            except (ValueError, TypeError):
+                hp["current_time"] = 0.0
+            movie["watch_progress"] = hp
+        else:
+            movie["watch_progress"] = None
 
-    cursor.execute("SELECT 1 FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    movie["is_saved"] = bool(cursor.fetchone())
-    
-    cursor.execute("SELECT h.`current_time`, h.duration, h.percent FROM watch_history h WHERE h.user_id = ? AND h.movie_id = ?", (uid, movie_id))
-    hist = cursor.fetchone()
-    if hist:
-        hp = dict(hist)
-        try:
-            hp["current_time"] = float(hp.get("current_time") or 0)
-        except (ValueError, TypeError):
-            hp["current_time"] = 0.0
-        movie["watch_progress"] = hp
-    else:
-        movie["watch_progress"] = None
+        cursor.execute("""
+        SELECT * FROM scene_markers WHERE user_id = ? AND movie_id = ? ORDER BY time_sec ASC
+        """, (uid, movie_id))
+        markers = [dict(m) for m in cursor.fetchall()]
 
-    cursor.execute("""
-    SELECT * FROM scene_markers WHERE user_id = ? AND movie_id = ? ORDER BY time_sec ASC
-    """, (uid, movie_id))
-    markers = [dict(m) for m in cursor.fetchall()]
+        # Alternate Quality / Multi-part Versions of the SAME movie
+        variants = get_movie_variants(cursor, movie.get('code'), movie_id)
+        
+        # 1. More works by the SAME ACTRESS (if known)
+        actress_name = movie.get('actress') or ''
+        actress_movies = []
+        if actress_name and actress_name != 'Unknown Actress':
+            cursor.execute("""
+            SELECT * FROM movies 
+            WHERE actress = ? AND id != ? AND COALESCE(is_hidden, 0) = 0
+            ORDER BY COALESCE(file_mtime, 0) DESC
+            LIMIT 15
+            """, (actress_name, movie_id))
+            actress_movies = [dict(r) for r in cursor.fetchall()]
 
-    # Alternate Quality / Multi-part Versions of the SAME movie
-    variants = get_movie_variants(cursor, movie.get('code'), movie_id)
-    
-    # 1. More works by the SAME ACTRESS (if known)
-    actress_name = movie.get('actress') or ''
-    actress_movies = []
-    if actress_name and actress_name != 'Unknown Actress':
+        # 2. More works in the SAME SET / COLLECTION / SERIES
+        collection_name = movie.get('collection') or ''
+        series_name = movie.get('series') or ''
+        collection_movies = []
+        if collection_name:
+            cursor.execute("""
+            SELECT * FROM movies 
+            WHERE collection = ? AND id != ? AND COALESCE(is_hidden, 0) = 0
+            ORDER BY COALESCE(file_mtime, 0) DESC
+            LIMIT 15
+            """, (collection_name, movie_id))
+            collection_movies = [dict(r) for r in cursor.fetchall()]
+
+        # 3. Overall Related (combines actress, series/collection, studio)
         cursor.execute("""
         SELECT * FROM movies 
-        WHERE actress = ? AND id != ? AND COALESCE(is_hidden, 0) = 0
-        ORDER BY COALESCE(file_mtime, 0) DESC
-        LIMIT 15
-        """, (actress_name, movie_id))
-        actress_movies = [dict(r) for r in cursor.fetchall()]
+        WHERE (actress = ? OR collection = ? OR (studio != '' AND studio = ?)) 
+          AND id != ? AND COALESCE(is_hidden, 0) = 0
+        ORDER BY CASE 
+            WHEN actress = ? AND actress != 'Unknown Actress' THEN 0 
+            WHEN series != '' AND series = ? THEN 1
+            WHEN collection = ? THEN 2
+            ELSE 3 
+        END, RAND()
+        LIMIT 20
+        """, (actress_name, collection_name, movie.get('studio') or '', movie_id, 
+              actress_name, series_name, collection_name))
+        related = [dict(r) for r in cursor.fetchall()]
 
-    # 2. More works in the SAME SET / COLLECTION / SERIES
-    collection_name = movie.get('collection') or ''
-    series_name = movie.get('series') or ''
-    collection_movies = []
-    if collection_name:
-        cursor.execute("""
-        SELECT * FROM movies 
-        WHERE collection = ? AND id != ? AND COALESCE(is_hidden, 0) = 0
-        ORDER BY COALESCE(file_mtime, 0) DESC
-        LIMIT 15
-        """, (collection_name, movie_id))
-        collection_movies = [dict(r) for r in cursor.fetchall()]
-
-    # 3. Overall Related (combines actress, series/collection, studio)
-    cursor.execute("""
-    SELECT * FROM movies 
-    WHERE (actress = ? OR collection = ? OR (studio != '' AND studio = ?)) 
-      AND id != ? AND COALESCE(is_hidden, 0) = 0
-    ORDER BY CASE 
-        WHEN actress = ? AND actress != 'Unknown Actress' THEN 0 
-        WHEN series != '' AND series = ? THEN 1
-        WHEN collection = ? THEN 2
-        ELSE 3 
-    END, RAND()
-    LIMIT 20
-    """, (actress_name, collection_name, movie.get('studio') or '', movie_id, 
-          actress_name, series_name, collection_name))
-    related = [dict(r) for r in cursor.fetchall()]
-
-    # Actress profile statistics (for linking actress info card)
-    actress_info = None
-    if actress_name and actress_name != 'Unknown Actress':
-        cursor.execute("""
-        SELECT COUNT(*) as movie_count, SUM(file_size) as total_size
-        FROM movies 
-        WHERE actress = ? AND COALESCE(is_hidden, 0) = 0
-        """, (actress_name,))
-        act_stat = cursor.fetchone()
-        actress_info = {
-            "name": actress_name,
-            "movie_count": act_stat['movie_count'] if act_stat else 0,
-            "total_size_fmt": format_bytes((act_stat['total_size'] if act_stat else 0) or 0)
-        }
-    
-    conn.close()
+        # Actress profile statistics (for linking actress info card)
+        actress_info = None
+        if actress_name and actress_name != 'Unknown Actress':
+            cursor.execute("""
+            SELECT COUNT(*) as movie_count, SUM(file_size) as total_size
+            FROM movies 
+            WHERE actress = ? AND COALESCE(is_hidden, 0) = 0
+            """, (actress_name,))
+            act_stat = cursor.fetchone()
+            actress_info = {
+                "name": actress_name,
+                "movie_count": act_stat['movie_count'] if act_stat else 0,
+                "total_size_fmt": format_bytes((act_stat['total_size'] if act_stat else 0) or 0)
+            }
+    finally:
+        conn.close()
     
     return jsonify({
         "movie": movie,
@@ -1345,9 +1377,6 @@ def api_actresses():
     page = max(1, safe_int(request.args.get('page'), 1))
     per_page = min(100, max(12, safe_int(request.args.get('per_page'), 48)))
 
-    conn = get_db()
-    cursor = conn.cursor()
-
     where_clause = "WHERE m.actress IS NOT NULL AND m.actress != '' AND m.actress != 'Unknown Actress' AND COALESCE(m.is_hidden, 0) = 0"
     params = []
     if search:
@@ -1360,8 +1389,6 @@ def api_actresses():
     LEFT JOIN actress_profiles ap ON m.actress = ap.name
     {where_clause}
     """
-    cursor.execute(count_sql, params)
-    total_actresses = cursor.fetchone()[0]
 
     order_sql = "ORDER BY movie_count DESC, total_views DESC"
     if sort == 'name':
@@ -1387,14 +1414,22 @@ def api_actresses():
     {order_sql}
     LIMIT ? OFFSET ?
     """
-    params.extend([per_page, offset])
-    cursor.execute(query_sql, params)
-    rows = []
-    for r in cursor.fetchall():
-        d = dict(r)
-        d['size_fmt'] = format_bytes(d.get('total_size') or 0)
-        rows.append(d)
-    conn.close()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(count_sql, params)
+        cnt_row = cursor.fetchone()
+        total_actresses = int(cnt_row[0]) if cnt_row else 0
+
+        cursor.execute(query_sql, params + [per_page, offset])
+        rows = []
+        for r in cursor.fetchall():
+            d = dict(r)
+            d['size_fmt'] = format_bytes(d.get('total_size') or 0)
+            rows.append(d)
+    finally:
+        conn.close()
 
     total_pages = max(1, (total_actresses + per_page - 1) // per_page)
     return jsonify({
@@ -1408,26 +1443,28 @@ def api_actresses():
 @app.route('/api/collections')
 def api_collections():
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-    SELECT collection, COUNT(*) as count
-    FROM movies 
-    WHERE COALESCE(is_hidden, 0) = 0
-    GROUP BY collection
-    ORDER BY count DESC
-    """)
-    collections = [dict(row) for row in cursor.fetchall()]
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+        SELECT collection, COUNT(*) as count
+        FROM movies 
+        WHERE COALESCE(is_hidden, 0) = 0
+        GROUP BY collection
+        ORDER BY count DESC
+        """)
+        collections = [dict(row) for row in cursor.fetchall()]
 
-    cursor.execute("""
-    SELECT studio, COUNT(*) as count
-    FROM movies
-    WHERE COALESCE(is_hidden, 0) = 0 AND studio IS NOT NULL AND studio != ''
-    GROUP BY studio
-    ORDER BY count DESC
-    LIMIT 100
-    """)
-    studios = [dict(row) for row in cursor.fetchall()]
-    conn.close()
+        cursor.execute("""
+        SELECT studio, COUNT(*) as count
+        FROM movies
+        WHERE COALESCE(is_hidden, 0) = 0 AND studio IS NOT NULL AND studio != ''
+        GROUP BY studio
+        ORDER BY count DESC
+        LIMIT 100
+        """)
+        studios = [dict(row) for row in cursor.fetchall()]
+    finally:
+        conn.close()
     return jsonify({"collections": collections, "studios": studios})
 
 
@@ -1436,12 +1473,14 @@ def api_collections():
 @app.route('/stream/<movie_id>')
 def stream_movie(movie_id):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT file_path, extension FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path, extension FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     
-    if not row or not os.path.exists(row['file_path']):
+    if not row or not row['file_path'] or not os.path.exists(row['file_path']):
         return Response("Video file not found on NAS", status=404)
         
     file_path = row['file_path']
@@ -1456,16 +1495,18 @@ def stream_movie(movie_id):
 @app.route('/hls/<movie_id>/master.m3u8')
 def hls_playlist(movie_id):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT file_path FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    conn.close()
-    if not row or not os.path.exists(row['file_path']):
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+    if not row or not row['file_path'] or not os.path.exists(row['file_path']):
         return Response("Movie not found", status=404)
 
     start_sec = request.args.get('start', 0)
     m3u8_path, _ = hls_manager.get_or_start_hls(movie_id, row['file_path'], start_sec=start_sec)
-    if not os.path.exists(m3u8_path):
+    if not m3u8_path or not os.path.exists(m3u8_path):
         return Response("Playlist initializing, please wait...", status=503)
 
     try:
@@ -1498,10 +1539,12 @@ def api_preview_frame(movie_id):
 
     if not file_path:
         conn = get_db()
-        cursor = conn.cursor()
-        cursor.execute("SELECT file_path FROM movies WHERE id = ?", (movie_id,))
-        row = cursor.fetchone()
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT file_path FROM movies WHERE id = ?", (movie_id,))
+            row = cursor.fetchone()
+        finally:
+            conn.close()
         if not row or not row['file_path']:
             return Response(status=404)
         file_path = row['file_path']
@@ -1527,31 +1570,33 @@ def api_stop_hls(movie_id):
 @app.route('/download/<movie_id>')
 def download_movie(movie_id):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT file_path, file_name FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    conn.close()
-    if not row or not os.path.exists(row['file_path']):
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path, file_name FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
+    if not row or not row['file_path'] or not os.path.exists(row['file_path']):
         return Response("File not found", status=404)
     return send_file(row['file_path'], as_attachment=True, download_name=row['file_name'])
 
 @app.route('/poster/<movie_id>')
 def movie_poster(movie_id):
     # Fast-path: serve cached local thumbnail directly without opening a DB connection
-    safe_id = re.sub(r'[^a-zA-Z0-9_-]', '', movie_id or '')
+    safe_id = sanitize_id(movie_id)
     if safe_id:
         for suffix in (f"{safe_id}_custom.jpg", f"{safe_id}.jpg"):
             cached_path = os.path.join(THUMBNAILS_DIR, suffix)
             if os.path.exists(cached_path) and os.path.getsize(cached_path) > 0:
-                resp = send_file(cached_path, mimetype='image/jpeg')
-                resp.headers['Cache-Control'] = 'public, max-age=86400'
-                return resp
+                return serve_cached_image(cached_path, 'image/jpeg', max_age=86400)
 
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT file_path, poster_path FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path, poster_path FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     
     if not row:
         return Response("Poster not found", status=404)
@@ -1561,10 +1606,12 @@ def movie_poster(movie_id):
 @app.route('/subtitle/<movie_id>')
 def movie_subtitle(movie_id):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, code, file_path, subtitle_path, extension, has_sub_thai FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, code, file_path, subtitle_path, extension, has_sub_thai FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     
     if row:
         file_path = row['file_path'] or ''
@@ -1604,40 +1651,45 @@ def movie_subtitle(movie_id):
 @app.route('/api/markers/<movie_id>', methods=['GET', 'POST', 'DELETE'])
 def api_movie_markers(movie_id):
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
     if request.method == 'GET':
-        cursor.execute("SELECT * FROM scene_markers WHERE user_id = ? AND movie_id = ? ORDER BY time_sec ASC", (uid, movie_id))
-        markers = [dict(r) for r in cursor.fetchall()]
-        conn.close()
+        conn = get_db()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM scene_markers WHERE user_id = ? AND movie_id = ? ORDER BY time_sec ASC", (uid, movie_id))
+            markers = [dict(r) for r in cursor.fetchall()]
+        finally:
+            conn.close()
         return jsonify({"markers": markers})
-    elif request.method == 'POST':
+
+    if request.method == 'POST':
         data = request.get_json(silent=True) or {}
         try:
             time_sec = max(0.0, float(data.get('time_sec', 0) or 0))
         except (ValueError, TypeError):
-            conn.close()
             return jsonify({"success": False, "error": "Invalid time_sec"}), 400
-        label = (data.get('label') or '').strip()
+        label = str(data.get('label') or '').strip()[:200]
         if not label:
             mm = int(time_sec // 60)
             ss = int(time_sec % 60)
             label = f"Scene {mm:02d}:{ss:02d}"
-        cursor.execute("INSERT INTO scene_markers (user_id, movie_id, time_sec, label) VALUES (?, ?, ?, ?)", (uid, movie_id, time_sec, label))
-        conn.commit()
-        cursor.execute("SELECT * FROM scene_markers WHERE user_id = ? AND movie_id = ? ORDER BY time_sec ASC", (uid, movie_id))
-        markers = [dict(r) for r in cursor.fetchall()]
-        conn.close()
+        try:
+            with get_db() as conn:
+                cursor = conn.cursor()
+                cursor.execute("INSERT INTO scene_markers (user_id, movie_id, time_sec, label) VALUES (?, ?, ?, ?)", (uid, movie_id, time_sec, label))
+                cursor.execute("SELECT * FROM scene_markers WHERE user_id = ? AND movie_id = ? ORDER BY time_sec ASC", (uid, movie_id))
+                markers = [dict(r) for r in cursor.fetchall()]
+        except pymysql.IntegrityError:
+            return jsonify({"success": False, "error": "Movie not found"}), 404
         return jsonify({"success": True, "markers": markers})
-    elif request.method == 'DELETE':
-        marker_id = request.args.get('marker_id')
-        if marker_id:
+
+    marker_id = safe_int(request.args.get('marker_id'), 0)
+    with get_db() as conn:
+        cursor = conn.cursor()
+        if marker_id > 0:
             cursor.execute("DELETE FROM scene_markers WHERE id = ? AND user_id = ? AND movie_id = ?", (marker_id, uid, movie_id))
-            conn.commit()
         cursor.execute("SELECT * FROM scene_markers WHERE user_id = ? AND movie_id = ? ORDER BY time_sec ASC", (uid, movie_id))
         markers = [dict(r) for r in cursor.fetchall()]
-        conn.close()
-        return jsonify({"success": True, "markers": markers})
+    return jsonify({"success": True, "markers": markers})
 
 @app.route('/api/movie/<movie_id>/capture-poster', methods=['POST'])
 def api_capture_poster(movie_id):
@@ -1647,31 +1699,41 @@ def api_capture_poster(movie_id):
     """
     data = request.get_json(silent=True) or {}
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT file_path FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    if not row:
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT file_path FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+    finally:
         conn.close()
+    if not row:
         return jsonify({"success": False, "error": "Movie not found"}), 404
+
+    safe_id = sanitize_id(movie_id)
+    if not safe_id:
+        return jsonify({"success": False, "error": "Invalid movie ID"}), 400
 
     if data.get("image_base64"):
         try:
-            from streamer import sanitize_id
-            safe_id = sanitize_id(movie_id)
-            if not safe_id:
-                conn.close()
-                return jsonify({"success": False, "error": "Invalid movie ID"}), 400
-            raw_b64 = data["image_base64"].split(",")[-1]
-            img_bytes = base64.b64decode(raw_b64)
+            raw_b64 = str(data["image_base64"]).split(",")[-1]
+            img_bytes = base64.b64decode(raw_b64, validate=True)
+            if not img_bytes or len(img_bytes) > 10 * 1024 * 1024:
+                return jsonify({"success": False, "error": "Invalid image size"}), 400
             target_path = os.path.join(THUMBNAILS_DIR, f"{safe_id}_custom.jpg")
-            with open(target_path, "wb") as f:
-                f.write(img_bytes)
-            cursor.execute("UPDATE movies SET poster_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (target_path, movie_id))
-            conn.commit()
-            conn.close()
+            tmp_path = f"{target_path}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(img_bytes)
+                os.replace(tmp_path, target_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+            with get_db() as conn:
+                conn.execute("UPDATE movies SET poster_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (target_path, movie_id))
             return jsonify({"success": True, "poster_path": target_path})
         except Exception as e:
-            conn.close()
             return jsonify({"success": False, "error": str(e)}), 400
 
     try:
@@ -1680,18 +1742,21 @@ def api_capture_poster(movie_id):
         timestamp_sec = 120.0
     ok, result = capture_frame_to_thumbnail(movie_id, row["file_path"], timestamp_sec)
     if ok:
-        cursor.execute("UPDATE movies SET poster_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (result, movie_id))
-        conn.commit()
-        conn.close()
+        # Remove any stale custom poster so the newly captured frame takes precedence
+        custom_path = os.path.join(THUMBNAILS_DIR, f"{safe_id}_custom.jpg")
+        if os.path.exists(custom_path):
+            try:
+                os.remove(custom_path)
+            except OSError:
+                pass
+        with get_db() as conn:
+            conn.execute("UPDATE movies SET poster_path = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?", (result, movie_id))
         return jsonify({"success": True, "poster_path": result})
-    conn.close()
     return jsonify({"success": False, "error": result}), 400
 
 @app.route('/api/history', methods=['GET', 'POST', 'DELETE'])
 def api_history():
-    conn = get_db()
-    cursor = conn.cursor()
-    
+    uid = get_current_user_id()
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
         movie_id = data.get('movie_id')
@@ -1699,39 +1764,39 @@ def api_history():
             current_time = max(0.0, float(data.get('current_time', 0) or 0))
             duration = max(0.0, float(data.get('duration', 0) or 0))
         except (ValueError, TypeError):
-            conn.close()
             return jsonify({"success": False, "error": "Invalid time values"}), 400
         percent = (current_time / duration * 100) if duration > 0 else 0
         
-        uid = get_current_user_id()
         if movie_id:
-            cursor.execute("""
-            INSERT INTO watch_history (user_id, movie_id, `current_time`, duration, percent, last_watched)
-            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON DUPLICATE KEY UPDATE
-                `current_time`=VALUES(`current_time`),
-                duration=VALUES(duration),
-                percent=VALUES(percent),
-                last_watched=CURRENT_TIMESTAMP
-            """, (uid, movie_id, current_time, duration, percent))
-            conn.commit()
-            _invalidate_user_lib_cache(uid)
-            
-        conn.close()
+            try:
+                with get_db() as conn:
+                    conn.execute("""
+                    INSERT INTO watch_history (user_id, movie_id, `current_time`, duration, percent, last_watched)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON DUPLICATE KEY UPDATE
+                        `current_time`=VALUES(`current_time`),
+                        duration=VALUES(duration),
+                        percent=VALUES(percent),
+                        last_watched=CURRENT_TIMESTAMP
+                    """, (uid, movie_id, current_time, duration, percent))
+                _invalidate_user_lib_cache(uid)
+            except pymysql.IntegrityError:
+                return jsonify({"success": False, "error": "Movie not found"}), 404
         return jsonify({"success": True})
-    elif request.method == 'DELETE':
-        uid = get_current_user_id()
+
+    if request.method == 'DELETE':
         movie_id = request.args.get('movie_id')
-        if movie_id:
-            cursor.execute("DELETE FROM watch_history WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-        else:
-            cursor.execute("DELETE FROM watch_history WHERE user_id = ?", (uid,))
-        conn.commit()
-        conn.close()
+        with get_db() as conn:
+            if movie_id:
+                conn.execute("DELETE FROM watch_history WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+            else:
+                conn.execute("DELETE FROM watch_history WHERE user_id = ?", (uid,))
         _invalidate_user_lib_cache(uid)
         return jsonify({"success": True, "message": "ล้างประวัติการรับชมทั้งหมดเรียบร้อยแล้ว"})
-    else:
-        uid = get_current_user_id()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
         cursor.execute("""
         SELECT m.*, h.`current_time`, h.duration, h.percent, h.last_watched
         FROM watch_history h
@@ -1741,8 +1806,9 @@ def api_history():
         LIMIT 16
         """, (uid,))
         history_items = [dict(r) for r in cursor.fetchall()]
+    finally:
         conn.close()
-        return jsonify({"history": history_items})
+    return jsonify({"history": history_items})
 
 @app.route('/api/favorite', methods=['POST'])
 def toggle_favorite():
@@ -1751,20 +1817,18 @@ def toggle_favorite():
     if not movie_id:
         return jsonify({"error": "movie_id required"}), 400
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    exists = cursor.fetchone()
-    
-    if exists:
-        cursor.execute("DELETE FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-        is_fav = False
-    else:
-        cursor.execute("INSERT INTO favorites (user_id, movie_id) VALUES (?, ?)", (uid, movie_id))
-        is_fav = True
-        
-    conn.commit()
-    conn.close()
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+            if cursor.fetchone():
+                cursor.execute("DELETE FROM favorites WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+                is_fav = False
+            else:
+                cursor.execute("INSERT INTO favorites (user_id, movie_id) VALUES (?, ?) ON DUPLICATE KEY UPDATE movie_id = movie_id", (uid, movie_id))
+                is_fav = True
+    except pymysql.IntegrityError:
+        return jsonify({"success": False, "error": "Movie not found"}), 404
     _invalidate_user_lib_cache(uid)
     return jsonify({"success": True, "is_favorite": is_fav})
 
@@ -1772,16 +1836,18 @@ def toggle_favorite():
 def get_favorites():
     uid = get_current_user_id()
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-    SELECT m.*, f.created_at as favorited_at, 1 as is_favorite
-    FROM favorites f
-    JOIN movies m ON f.movie_id = m.id
-    WHERE f.user_id = ?
-    ORDER BY f.created_at DESC
-    """, (uid,))
-    favs = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+        SELECT m.*, f.created_at as favorited_at, 1 as is_favorite
+        FROM favorites f
+        JOIN movies m ON f.movie_id = m.id
+        WHERE f.user_id = ?
+        ORDER BY f.created_at DESC
+        """, (uid,))
+        favs = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     return jsonify({"favorites": favs})
 
 # ==================== SAVED / WATCH LATER (INSTAGRAM-STYLE BOOKMARKS) ====================
@@ -1795,26 +1861,23 @@ def toggle_save_clip():
         return jsonify({"error": "movie_id required"}), 400
 
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    exists = cursor.fetchone()
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+            if cursor.fetchone():
+                cursor.execute("DELETE FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
+                is_saved = False
+                msg = "ลบออกจากรายการบันทึกแล้ว"
+            else:
+                cursor.execute("INSERT INTO saved_clips (user_id, movie_id) VALUES (?, ?) ON DUPLICATE KEY UPDATE movie_id = movie_id", (uid, movie_id))
+                is_saved = True
+                msg = "🔖 บันทึกไว้ดูทีหลังแล้ว (Saved to Watch Later)"
 
-    if exists:
-        cursor.execute("DELETE FROM saved_clips WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-        is_saved = False
-        msg = "ลบออกจากรายการบันทึกแล้ว"
-    else:
-        cursor.execute("INSERT INTO saved_clips (user_id, movie_id) VALUES (?, ?)", (uid, movie_id))
-        is_saved = True
-        msg = "🔖 บันทึกไว้ดูทีหลังแล้ว (Saved to Watch Later)"
-
-    conn.commit()
-
-    # Get updated count
-    cursor.execute("SELECT COUNT(*) as count FROM saved_clips WHERE user_id = ?", (uid,))
-    total_saved = cursor.fetchone()['count'] or 0
-    conn.close()
+            cursor.execute("SELECT COUNT(*) as count FROM saved_clips WHERE user_id = ?", (uid,))
+            total_saved = (cursor.fetchone() or {}).get('count') or 0
+    except pymysql.IntegrityError:
+        return jsonify({"success": False, "error": "Movie not found"}), 404
     _invalidate_user_lib_cache(uid)
 
     return jsonify({"success": True, "is_saved": is_saved, "message": msg, "total_saved": total_saved})
@@ -1823,20 +1886,22 @@ def toggle_save_clip():
 def get_saved_clips():
     uid = get_current_user_id()
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-    SELECT m.*, s.created_at as saved_at, 1 as is_saved,
-           CASE WHEN f.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
-           COALESCE(h.percent, 0) as watch_percent
-    FROM saved_clips s
-    JOIN movies m ON s.movie_id = m.id
-    LEFT JOIN favorites f ON m.id = f.movie_id AND f.user_id = ?
-    LEFT JOIN watch_history h ON m.id = h.movie_id AND h.user_id = ?
-    WHERE s.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
-    ORDER BY s.created_at DESC
-    """, (uid, uid, uid))
-    saved = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+        SELECT m.*, s.created_at as saved_at, 1 as is_saved,
+               CASE WHEN f.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
+               COALESCE(h.percent, 0) as watch_percent
+        FROM saved_clips s
+        JOIN movies m ON s.movie_id = m.id
+        LEFT JOIN favorites f ON m.id = f.movie_id AND f.user_id = ?
+        LEFT JOIN watch_history h ON m.id = h.movie_id AND h.user_id = ?
+        WHERE s.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+        ORDER BY s.created_at DESC
+        """, (uid, uid, uid))
+        saved = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     return jsonify({"saved_clips": saved, "total": len(saved)})
 
 
@@ -1844,18 +1909,20 @@ def get_saved_clips():
 def api_continue_watching():
     uid = get_current_user_id()
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-    SELECT m.id, m.code, m.title, m.actress, m.quality, m.extension, m.file_date, m.duration_sec,
-           h.`current_time`, h.duration, h.percent, h.last_watched
-    FROM watch_history h
-    JOIN movies m ON h.movie_id = m.id
-    WHERE h.user_id = ? AND h.percent >= 1 AND h.percent <= 95 AND COALESCE(m.is_hidden, 0) = 0
-    ORDER BY h.last_watched DESC
-    LIMIT 12
-    """, (uid,))
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+        SELECT m.id, m.code, m.title, m.actress, m.quality, m.extension, m.file_date, m.duration_sec,
+               h.`current_time`, h.duration, h.percent, h.last_watched
+        FROM watch_history h
+        JOIN movies m ON h.movie_id = m.id
+        WHERE h.user_id = ? AND h.percent >= 1 AND h.percent <= 95 AND COALESCE(m.is_hidden, 0) = 0
+        ORDER BY h.last_watched DESC
+        LIMIT 12
+        """, (uid,))
+        rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
 
     for item in rows:
         dur = item.get("duration") or item.get("duration_sec") or 0
@@ -1874,11 +1941,8 @@ def api_continue_watching():
 @app.route('/api/continue-watching/<movie_id>', methods=['DELETE'])
 def api_dismiss_continue_watching(movie_id):
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM watch_history WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        conn.execute("DELETE FROM watch_history WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
     _invalidate_user_lib_cache(uid)
     return jsonify({"success": True})
 
@@ -1887,11 +1951,8 @@ def api_dismiss_continue_watching(movie_id):
 @app.route('/api/history/<movie_id>', methods=['DELETE'])
 def api_delete_history_item(movie_id):
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM watch_history WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        conn.execute("DELETE FROM watch_history WHERE user_id = ? AND movie_id = ?", (uid, movie_id))
     _invalidate_user_lib_cache(uid)
     return jsonify({"success": True, "message": "ลบออกจากประวัติแล้ว"})
 
@@ -1903,36 +1964,33 @@ def api_movie_rating_note(movie_id):
     rating = data.get('rating')
     notes = data.get('notes')
 
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM movies WHERE id = ?", (movie_id,))
-    if not cursor.fetchone():
-        conn.close()
-        return jsonify({"success": False, "error": "ไม่พบภาพยนตร์"}), 404
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id FROM movies WHERE id = ?", (movie_id,))
+        if not cursor.fetchone():
+            return jsonify({"success": False, "error": "ไม่พบภาพยนตร์"}), 404
 
-    updates = []
-    params = []
-    if rating is not None:
-        try:
-            r_val = max(0, min(5, int(rating)))
-            updates.append("rating = ?")
-            params.append(r_val)
-        except Exception:
-            pass
+        updates = []
+        params = []
+        if rating is not None:
+            try:
+                r_val = max(0, min(5, int(rating)))
+                updates.append("rating = ?")
+                params.append(r_val)
+            except (ValueError, TypeError):
+                pass
 
-    if notes is not None:
-        updates.append("notes = ?")
-        params.append(str(notes).strip())
+        if notes is not None:
+            updates.append("notes = ?")
+            params.append(str(notes).strip())
 
-    if updates:
-        updates.append("updated_at = CURRENT_TIMESTAMP")
-        params.append(movie_id)
-        cursor.execute(f"UPDATE movies SET {', '.join(updates)} WHERE id = ?", params)
-        conn.commit()
+        if updates:
+            updates.append("updated_at = CURRENT_TIMESTAMP")
+            params.append(movie_id)
+            cursor.execute(f"UPDATE movies SET {', '.join(updates)} WHERE id = ?", params)
 
-    cursor.execute("SELECT rating, notes FROM movies WHERE id = ?", (movie_id,))
-    res = dict(cursor.fetchone() or {})
-    conn.close()
+        cursor.execute("SELECT rating, notes FROM movies WHERE id = ?", (movie_id,))
+        res = dict(cursor.fetchone() or {})
     return jsonify({"success": True, "rating": res.get("rating", 0), "notes": res.get("notes", "")})
 
 # ==================== PLAYLISTS / USER COLLECTIONS ====================
@@ -1940,48 +1998,45 @@ def api_movie_rating_note(movie_id):
 @app.route('/api/playlists', methods=['GET', 'POST'])
 def api_playlists():
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
-        title = data.get('title', '').strip()
-        desc = data.get('description', '').strip()
+        title = str(data.get('title') or '').strip()[:200]
+        desc = str(data.get('description') or '').strip()[:1000]
         if not title:
-            conn.close()
             return jsonify({"success": False, "error": "กรุณาระบุชื่อเพลย์ลิสต์"}), 400
-        pid = hashlib.md5(f"{uid}_{title}_{time.time()}".encode()).hexdigest()[:12]
-        cursor.execute("INSERT INTO playlists (id, user_id, title, description) VALUES (?, ?, ?, ?)", (pid, uid, title, desc))
-        conn.commit()
-        conn.close()
+        pid = hashlib.md5(f"{uid}_{title}_{time.time()}_{random.random()}".encode()).hexdigest()[:12]
+        with get_db() as conn:
+            conn.execute("INSERT INTO playlists (id, user_id, title, description) VALUES (?, ?, ?, ?)", (pid, uid, title, desc))
         return jsonify({"success": True, "playlist": {"id": pid, "title": title, "description": desc, "movie_count": 0}})
 
-    cursor.execute("""
-    SELECT p.*,
-           COUNT(pm.movie_id) as movie_count,
-           MAX(pm.movie_id) as sample_movie_id
-    FROM playlists p
-    LEFT JOIN playlist_movies pm ON p.id = pm.playlist_id
-    WHERE p.user_id = ?
-    GROUP BY p.id
-    ORDER BY p.updated_at DESC
-    """, (uid,))
-    playlists = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+        SELECT p.*,
+               COUNT(pm.movie_id) as movie_count,
+               MAX(pm.movie_id) as sample_movie_id
+        FROM playlists p
+        LEFT JOIN playlist_movies pm ON p.id = pm.playlist_id
+        WHERE p.user_id = ?
+        GROUP BY p.id
+        ORDER BY p.updated_at DESC
+        """, (uid,))
+        playlists = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     return jsonify({"playlists": playlists, "total": len(playlists)})
 
 @app.route('/api/playlists/<playlist_id>', methods=['DELETE'])
 def api_delete_playlist(playlist_id):
     uid = get_current_user_id()
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM playlists WHERE id = ? AND user_id = ?", (playlist_id, uid))
-    if not cursor.fetchone():
-        conn.close()
-        return jsonify({"success": False, "error": "ไม่พบเพลย์ลิสต์"}), 404
-    cursor.execute("DELETE FROM playlist_movies WHERE playlist_id = ?", (playlist_id,))
-    cursor.execute("DELETE FROM playlists WHERE id = ? AND user_id = ?", (playlist_id, uid))
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT 1 FROM playlists WHERE id = ? AND user_id = ?", (playlist_id, uid))
+        if not cursor.fetchone():
+            return jsonify({"success": False, "error": "ไม่พบเพลย์ลิสต์"}), 404
+        cursor.execute("DELETE FROM playlist_movies WHERE playlist_id = ?", (playlist_id,))
+        cursor.execute("DELETE FROM playlists WHERE id = ? AND user_id = ?", (playlist_id, uid))
     return jsonify({"success": True, "message": "ลบเพลย์ลิสต์เรียบร้อยแล้ว"})
 
 @app.route('/api/playlists/<playlist_id>/toggle-movie', methods=['POST'])
@@ -1992,28 +2047,27 @@ def api_playlist_toggle_movie(playlist_id):
     if not movie_id:
         return jsonify({"error": "movie_id required"}), 400
 
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM playlists WHERE id = ? AND user_id = ?", (playlist_id, uid))
-    if not cursor.fetchone():
-        conn.close()
-        return jsonify({"success": False, "error": "ไม่พบเพลย์ลิสต์"}), 404
-    cursor.execute("SELECT 1 FROM playlist_movies WHERE playlist_id = ? AND movie_id = ?", (playlist_id, movie_id))
-    exists = cursor.fetchone()
-    if exists:
-        cursor.execute("DELETE FROM playlist_movies WHERE playlist_id = ? AND movie_id = ?", (playlist_id, movie_id))
-        is_in = False
-        msg = "นำออกจากเพลย์ลิสต์แล้ว"
-    else:
-        cursor.execute("INSERT INTO playlist_movies (playlist_id, movie_id) VALUES (?, ?)", (playlist_id, movie_id))
-        cursor.execute("UPDATE playlists SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (playlist_id,))
-        is_in = True
-        msg = "เพิ่มลงเพลย์ลิสต์สำเร็จ"
+    try:
+        with get_db() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT 1 FROM playlists WHERE id = ? AND user_id = ?", (playlist_id, uid))
+            if not cursor.fetchone():
+                return jsonify({"success": False, "error": "ไม่พบเพลย์ลิสต์"}), 404
+            cursor.execute("SELECT 1 FROM playlist_movies WHERE playlist_id = ? AND movie_id = ?", (playlist_id, movie_id))
+            if cursor.fetchone():
+                cursor.execute("DELETE FROM playlist_movies WHERE playlist_id = ? AND movie_id = ?", (playlist_id, movie_id))
+                is_in = False
+                msg = "นำออกจากเพลย์ลิสต์แล้ว"
+            else:
+                cursor.execute("INSERT INTO playlist_movies (playlist_id, movie_id) VALUES (?, ?) ON DUPLICATE KEY UPDATE movie_id = movie_id", (playlist_id, movie_id))
+                cursor.execute("UPDATE playlists SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", (playlist_id,))
+                is_in = True
+                msg = "เพิ่มลงเพลย์ลิสต์สำเร็จ"
 
-    conn.commit()
-    cursor.execute("SELECT COUNT(*) as count FROM playlist_movies WHERE playlist_id = ?", (playlist_id,))
-    cnt = cursor.fetchone()['count'] or 0
-    conn.close()
+            cursor.execute("SELECT COUNT(*) as count FROM playlist_movies WHERE playlist_id = ?", (playlist_id,))
+            cnt = (cursor.fetchone() or {}).get('count') or 0
+    except pymysql.IntegrityError:
+        return jsonify({"success": False, "error": "ไม่พบภาพยนตร์"}), 404
     return jsonify({"success": True, "is_in_playlist": is_in, "movie_count": cnt, "message": msg})
 
 @app.route('/api/movie/<movie_id>/playlists')
@@ -2021,20 +2075,22 @@ def api_movie_playlists(movie_id):
     """Get all playlists with indicator whether movie_id is currently inside"""
     uid = get_current_user_id()
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("""
-    SELECT p.id, p.title, p.description,
-           COUNT(all_pm.movie_id) as total_movies,
-           CASE WHEN cur_pm.movie_id IS NOT NULL THEN 1 ELSE 0 END as has_movie
-    FROM playlists p
-    LEFT JOIN playlist_movies all_pm ON p.id = all_pm.playlist_id
-    LEFT JOIN playlist_movies cur_pm ON p.id = cur_pm.playlist_id AND cur_pm.movie_id = ?
-    WHERE p.user_id = ?
-    GROUP BY p.id
-    ORDER BY p.title ASC
-    """, (movie_id, uid))
-    rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+        SELECT p.id, p.title, p.description,
+               COUNT(all_pm.movie_id) as total_movies,
+               CASE WHEN cur_pm.movie_id IS NOT NULL THEN 1 ELSE 0 END as has_movie
+        FROM playlists p
+        LEFT JOIN playlist_movies all_pm ON p.id = all_pm.playlist_id
+        LEFT JOIN playlist_movies cur_pm ON p.id = cur_pm.playlist_id AND cur_pm.movie_id = ?
+        WHERE p.user_id = ?
+        GROUP BY p.id
+        ORDER BY p.title ASC
+        """, (movie_id, uid))
+        rows = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
     return jsonify({"playlists": rows})
 
 # ==================== ADMIN STORAGE & HEALTH AUDIT APIS ====================
@@ -2045,29 +2101,32 @@ def api_admin_storage_stats():
     media_path = get_active_media_path()
     disk_info = {"total": 0, "used": 0, "free": 0, "percent_used": 0, "path": media_path}
     try:
-        check_target = media_path if os.path.exists(media_path) else os.path.dirname(media_path)
-        if os.path.exists(check_target):
-            usage = shutil.disk_usage(check_target)
-            disk_info["total"] = usage.total
-            disk_info["free"] = usage.free
-            disk_info["used"] = usage.used
-            disk_info["total_fmt"] = format_bytes(usage.total)
-            disk_info["free_fmt"] = format_bytes(usage.free)
-            disk_info["used_fmt"] = format_bytes(usage.used)
-            disk_info["percent_used"] = round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0
+        if media_path:
+            check_target = media_path if os.path.exists(media_path) else os.path.dirname(media_path)
+            if check_target and os.path.exists(check_target):
+                usage = shutil.disk_usage(check_target)
+                disk_info["total"] = usage.total
+                disk_info["free"] = usage.free
+                disk_info["used"] = usage.used
+                disk_info["total_fmt"] = format_bytes(usage.total)
+                disk_info["free_fmt"] = format_bytes(usage.free)
+                disk_info["used_fmt"] = format_bytes(usage.used)
+                disk_info["percent_used"] = round((usage.used / usage.total) * 100, 1) if usage.total > 0 else 0
     except Exception as e:
         disk_info["error"] = str(e)
 
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) as count, SUM(file_size) as total_bytes FROM movies WHERE COALESCE(is_hidden, 0) = 0")
-    m_stat = cursor.fetchone()
-    movie_count = m_stat['count'] or 0
-    movie_bytes = m_stat['total_bytes'] or 0
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) as count, SUM(file_size) as total_bytes FROM movies WHERE COALESCE(is_hidden, 0) = 0")
+        m_stat = cursor.fetchone() or {}
+        movie_count = m_stat.get('count') or 0
+        movie_bytes = m_stat.get('total_bytes') or 0
 
-    cursor.execute("SELECT COUNT(DISTINCT actress) as count FROM movies WHERE actress IS NOT NULL AND actress != '' AND actress != 'Unknown Actress'")
-    actress_count = cursor.fetchone()['count'] or 0
-    conn.close()
+        cursor.execute("SELECT COUNT(DISTINCT actress) as count FROM movies WHERE actress IS NOT NULL AND actress != '' AND actress != 'Unknown Actress'")
+        actress_count = (cursor.fetchone() or {}).get('count') or 0
+    finally:
+        conn.close()
 
     return jsonify({
         "disk": disk_info,
@@ -2080,50 +2139,52 @@ def api_admin_storage_stats():
 @admin_required
 def api_admin_health_check():
     conn = get_db()
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
 
-    # 1. Duplicate JAV codes across different files
-    cursor.execute("""
-    SELECT code, COUNT(*) as file_count, GROUP_CONCAT(file_name SEPARATOR ' || ') as files, GROUP_CONCAT(size_fmt SEPARATOR ' || ') as sizes
-    FROM movies
-    WHERE code IS NOT NULL AND code != '' AND COALESCE(is_hidden, 0) = 0
-    GROUP BY code
-    HAVING COUNT(*) > 1
-    ORDER BY COUNT(*) DESC, code ASC
-    LIMIT 50
-    """)
-    duplicates = [dict(r) for r in cursor.fetchall()]
-    if duplicates:
-        dup_codes = [d['code'] for d in duplicates]
-        placeholders = ','.join(['?'] * len(dup_codes))
-        cursor.execute(f"""
-        SELECT id, code, file_name, quality, size_fmt, file_size, rel_path
+        # 1. Duplicate JAV codes across different files
+        cursor.execute("""
+        SELECT code, COUNT(*) as file_count, GROUP_CONCAT(file_name SEPARATOR ' || ') as files, GROUP_CONCAT(size_fmt SEPARATOR ' || ') as sizes
         FROM movies
-        WHERE code IN ({placeholders}) AND COALESCE(is_hidden, 0) = 0
-        ORDER BY file_size DESC
-        """, dup_codes)
-        items_by_code = {}
-        for item in cursor.fetchall():
-            items_by_code.setdefault(item['code'], []).append(dict(item))
-        for d in duplicates:
-            d['items'] = items_by_code.get(d['code'], [])
+        WHERE code IS NOT NULL AND code != '' AND COALESCE(is_hidden, 0) = 0
+        GROUP BY code
+        HAVING COUNT(*) > 1
+        ORDER BY COUNT(*) DESC, code ASC
+        LIMIT 50
+        """)
+        duplicates = [dict(r) for r in cursor.fetchall()]
+        if duplicates:
+            dup_codes = [d['code'] for d in duplicates]
+            placeholders = ','.join(['?'] * len(dup_codes))
+            cursor.execute(f"""
+            SELECT id, code, file_name, quality, size_fmt, file_size, rel_path
+            FROM movies
+            WHERE code IN ({placeholders}) AND COALESCE(is_hidden, 0) = 0
+            ORDER BY file_size DESC
+            """, dup_codes)
+            items_by_code = {}
+            for item in cursor.fetchall():
+                items_by_code.setdefault(item['code'], []).append(dict(item))
+            for d in duplicates:
+                d['items'] = items_by_code.get(d['code'], [])
 
-    # 2. Corrupt or zero-size files
-    cursor.execute("""
-    SELECT id, code, title, file_name, file_size, size_fmt, rel_path
-    FROM movies
-    WHERE (file_size IS NULL OR file_size < 1024) AND COALESCE(is_hidden, 0) = 0
-    LIMIT 30
-    """)
-    zero_size = [dict(r) for r in cursor.fetchall()]
+        # 2. Corrupt or zero-size files
+        cursor.execute("""
+        SELECT id, code, title, file_name, file_size, size_fmt, rel_path
+        FROM movies
+        WHERE (file_size IS NULL OR file_size < 1024) AND COALESCE(is_hidden, 0) = 0
+        LIMIT 30
+        """)
+        zero_size = [dict(r) for r in cursor.fetchall()]
 
-    # 3. Missing metadata
-    cursor.execute("""
-    SELECT COUNT(*) as count FROM movies WHERE (actress IS NULL OR actress = '' OR actress = 'Unknown Actress') AND COALESCE(is_hidden, 0) = 0
-    """)
-    no_actress_count = cursor.fetchone()['count'] or 0
+        # 3. Missing metadata
+        cursor.execute("""
+        SELECT COUNT(*) as count FROM movies WHERE (actress IS NULL OR actress = '' OR actress = 'Unknown Actress') AND COALESCE(is_hidden, 0) = 0
+        """)
+        no_actress_count = (cursor.fetchone() or {}).get('count') or 0
+    finally:
+        conn.close()
 
-    conn.close()
     return jsonify({
         "duplicate_codes_count": len(duplicates),
         "duplicates": duplicates,
@@ -2167,94 +2228,96 @@ def api_admin_nas_browse():
 @app.route('/api/admin/movie/<movie_id>', methods=['PUT', 'DELETE'])
 @admin_required
 def api_admin_movie_edit(movie_id):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    if not row:
-        conn.close()
-        return jsonify({"success": False, "error": "ไม่พบข้อมูลภาพยนตร์"}), 404
-
-    if request.method == 'PUT':
-        data = request.get_json(silent=True) or {}
-        code = (data.get("code") if data.get("code") is not None else (row["code"] or "")).strip()
-        title = (data.get("title") if data.get("title") is not None else (row["title"] or "")).strip()
-        actress = (data.get("actress") if data.get("actress") is not None else (row["actress"] or "")).strip()
-        collection = (data.get("collection") if data.get("collection") is not None else (row["collection"] or "")).strip()
-        quality = (data.get("quality") if data.get("quality") is not None else (row["quality"] or "")).strip()
-        has_sub_thai = 1 if data.get("has_sub_thai", row["has_sub_thai"]) else 0
-        is_uncensored = 1 if data.get("is_uncensored", row["is_uncensored"]) else 0
-        is_hidden = 1 if data.get("is_hidden", row["is_hidden"]) else 0
-        tags = (data.get("tags") if data.get("tags") is not None else (row["tags"] or "")).strip()
-        notes = (data.get("notes") if data.get("notes") is not None else (row["notes"] or "")).strip()
-        description = (data.get("description") if data.get("description") is not None else (row["description"] or "")).strip()
-        studio = (data.get("studio") if data.get("studio") is not None else (row["studio"] or "")).strip()
-
-        cursor.execute("""
-        UPDATE movies SET
-            code = ?, title = ?, actress = ?, collection = ?,
-            quality = ?, has_sub_thai = ?, is_uncensored = ?,
-            is_hidden = ?, tags = ?, notes = ?, description = ?, studio = ?,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-        """, (code, title, actress, collection, quality, has_sub_thai, is_uncensored, is_hidden, tags, notes, description, studio, movie_id))
-        conn.commit()
+    with get_db() as conn:
+        cursor = conn.cursor()
         cursor.execute("SELECT * FROM movies WHERE id = ?", (movie_id,))
-        updated = dict(cursor.fetchone())
-        conn.close()
-        invalidate_library_caches()
-        return jsonify({"success": True, "movie": updated})
+        row = cursor.fetchone()
+        if not row:
+            return jsonify({"success": False, "error": "ไม่พบข้อมูลภาพยนตร์"}), 404
 
-    elif request.method == 'DELETE':
+        if request.method == 'PUT':
+            data = request.get_json(silent=True) or {}
+            def _s(field):
+                val = data.get(field)
+                return str(val if val is not None else (row[field] or "")).strip()
+
+            code = _s("code")
+            title = _s("title")
+            actress = _s("actress")
+            collection = _s("collection")
+            quality = _s("quality")
+            has_sub_thai = 1 if data.get("has_sub_thai", row["has_sub_thai"]) else 0
+            is_uncensored = 1 if data.get("is_uncensored", row["is_uncensored"]) else 0
+            is_hidden = 1 if data.get("is_hidden", row["is_hidden"]) else 0
+            tags = _s("tags")
+            notes = _s("notes")
+            description = _s("description")
+            studio = _s("studio")
+
+            cursor.execute("""
+            UPDATE movies SET
+                code = ?, title = ?, actress = ?, collection = ?,
+                quality = ?, has_sub_thai = ?, is_uncensored = ?,
+                is_hidden = ?, tags = ?, notes = ?, description = ?, studio = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """, (code, title, actress, collection, quality, has_sub_thai, is_uncensored, is_hidden, tags, notes, description, studio, movie_id))
+            cursor.execute("SELECT * FROM movies WHERE id = ?", (movie_id,))
+            updated = dict(cursor.fetchone())
+            invalidate_library_caches()
+            return jsonify({"success": True, "movie": updated})
+
         delete_physical = request.args.get('delete_file', '0') == '1'
         file_path = row['file_path']
-        if delete_physical and file_path and os.path.exists(file_path):
+        if delete_physical and file_path and os.path.isfile(file_path):
             try:
                 os.remove(file_path)
             except Exception as e:
-                conn.close()
                 return jsonify({"success": False, "error": f"ไม่สามารถลบไฟล์จริงบน NAS ได้: {str(e)}"}), 500
 
         cursor.execute("DELETE FROM movies WHERE id = ?", (movie_id,))
-        conn.commit()
-        conn.close()
-        invalidate_library_caches()
-        return jsonify({"success": True})
+
+    invalidate_library_caches()
+    return jsonify({"success": True})
 
 @app.route('/api/admin/movies/batch', methods=['POST'])
 @admin_required
 def api_admin_movies_batch():
     data = request.get_json(silent=True) or {}
-    movie_ids = data.get("movie_ids", [])
-    action = data.get("action", "")
+    raw_ids = data.get("movie_ids", [])
+    action = str(data.get("action") or "").strip()
     value = data.get("value", "")
 
-    if not isinstance(movie_ids, list) or not movie_ids or not action:
+    if not isinstance(raw_ids, list) or not action:
+        return jsonify({"success": False, "error": "ข้อมูลไม่ครบถ้วน"}), 400
+    movie_ids = list(dict.fromkeys(str(mid).strip() for mid in raw_ids if mid is not None and str(mid).strip()))
+    if not movie_ids:
         return jsonify({"success": False, "error": "ข้อมูลไม่ครบถ้วน"}), 400
 
-    conn = get_db()
-    cursor = conn.cursor()
-    placeholders = ",".join(["?"] * len(movie_ids))
-
-    if action == "set_actress":
-        cursor.execute(f"UPDATE movies SET actress = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [value] + movie_ids)
-    elif action == "set_collection":
-        cursor.execute(f"UPDATE movies SET collection = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [value] + movie_ids)
-    elif action == "set_sub_thai":
-        cursor.execute(f"UPDATE movies SET has_sub_thai = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [1 if value else 0] + movie_ids)
-    elif action == "set_uncensored":
-        cursor.execute(f"UPDATE movies SET is_uncensored = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [1 if value else 0] + movie_ids)
-    elif action == "set_hidden":
-        cursor.execute(f"UPDATE movies SET is_hidden = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [1 if value else 0] + movie_ids)
-    elif action == "delete_db":
-        cursor.execute(f"DELETE FROM movies WHERE id IN ({placeholders})", movie_ids)
-    else:
-        conn.close()
+    valid_actions = {"set_actress", "set_collection", "set_sub_thai", "set_uncensored", "set_hidden", "delete_db"}
+    if action not in valid_actions:
         return jsonify({"success": False, "error": "Unknown action"}), 400
 
-    affected = cursor.rowcount
-    conn.commit()
-    conn.close()
+    affected = 0
+    with get_db() as conn:
+        cursor = conn.cursor()
+        for i in range(0, len(movie_ids), 200):
+            chunk = movie_ids[i:i + 200]
+            placeholders = ",".join(["?"] * len(chunk))
+            if action == "set_actress":
+                cursor.execute(f"UPDATE movies SET actress = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [str(value).strip()] + chunk)
+            elif action == "set_collection":
+                cursor.execute(f"UPDATE movies SET collection = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [str(value).strip()] + chunk)
+            elif action == "set_sub_thai":
+                cursor.execute(f"UPDATE movies SET has_sub_thai = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [1 if value else 0] + chunk)
+            elif action == "set_uncensored":
+                cursor.execute(f"UPDATE movies SET is_uncensored = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [1 if value else 0] + chunk)
+            elif action == "set_hidden":
+                cursor.execute(f"UPDATE movies SET is_hidden = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})", [1 if value else 0] + chunk)
+            elif action == "delete_db":
+                cursor.execute(f"DELETE FROM movies WHERE id IN ({placeholders})", chunk)
+            affected += cursor.rowcount
+
     invalidate_library_caches()
     return jsonify({"success": True, "affected": affected})
 
@@ -2262,24 +2325,24 @@ def api_admin_movies_batch():
 @admin_required
 def api_admin_actress_rename():
     data = request.get_json(silent=True) or {}
-    old_name = (data.get("old_name") or "").strip()
-    new_name = (data.get("new_name") or "").strip()
-    cover_movie_id = (data.get("cover_movie_id") or "").strip()
+    old_name = str(data.get("old_name") or "").strip()
+    new_name = str(data.get("new_name") or "").strip()
+    cover_movie_id = str(data.get("cover_movie_id") or "").strip()
 
     if not old_name or not new_name:
         return jsonify({"success": False, "error": "กรุณาระบุชื่อเดิมและชื่อใหม่"}), 400
 
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE movies SET actress = ?, updated_at = CURRENT_TIMESTAMP WHERE actress = ?", (new_name, old_name))
-    affected = cursor.rowcount
-    if cover_movie_id:
-        cursor.execute("""
-        INSERT INTO actress_profiles (name, cover_movie_id, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON DUPLICATE KEY UPDATE cover_movie_id = VALUES(cover_movie_id), updated_at = CURRENT_TIMESTAMP
-        """, (new_name, cover_movie_id))
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE movies SET actress = ?, updated_at = CURRENT_TIMESTAMP WHERE actress = ?", (new_name, old_name))
+        affected = cursor.rowcount
+        if cover_movie_id:
+            cursor.execute("""
+            INSERT INTO actress_profiles (name, cover_movie_id, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON DUPLICATE KEY UPDATE cover_movie_id = VALUES(cover_movie_id), updated_at = CURRENT_TIMESTAMP
+            """, (new_name, cover_movie_id))
+
+    invalidate_library_caches()
     return jsonify({"success": True, "affected": affected})
 
 @app.route('/api/admin/maintenance', methods=['POST'])
@@ -2290,6 +2353,7 @@ def api_admin_maintenance():
 
     if task == "clean_orphans":
         removed = clean_orphaned_movies()
+        invalidate_library_caches()
         return jsonify({"success": True, "message": f"ตรวจสอบและลบรายการที่ไม่มีไฟล์อยู่จริงแล้ว {removed} รายการ"})
     elif task == "clear_thumb_cache":
         count = 0
@@ -2307,11 +2371,11 @@ def api_admin_maintenance():
         conn = get_db()
         try:
             conn.execute("OPTIMIZE TABLE movies, watch_history, favorites, saved_clips, scene_markers, actress_profiles, playlists, playlist_movies, settings")
-            conn.close()
             return jsonify({"success": True, "message": "จัดเรียงและปรับปรุงประสิทธิภาพฐานข้อมูล MySQL (OPTIMIZE TABLE) เรียบร้อยแล้ว"})
         except Exception as e:
-            conn.close()
             return jsonify({"success": False, "error": f"ไม่สามารถจัดเรียงฐานข้อมูลได้ในขณะนี้: {str(e)}"}), 500
+        finally:
+            conn.close()
     return jsonify({"success": False, "error": "ไม่พบคำสั่งที่ระบุ"}), 400
 
 # ==================== JAV METADATA & SYNOPSIS API ====================
@@ -2321,10 +2385,12 @@ def api_admin_maintenance():
 @admin_required
 def api_fetch_single_metadata(movie_id):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, code, title, file_name FROM movies WHERE id = ?", (movie_id,))
-    row = cursor.fetchone()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, code, title, file_name FROM movies WHERE id = ?", (movie_id,))
+        row = cursor.fetchone()
+    finally:
+        conn.close()
     if not row:
         return jsonify({"success": False, "error": "Movie not found"}), 404
 
@@ -2337,6 +2403,7 @@ def api_fetch_single_metadata(movie_id):
         return jsonify({"success": False, "error": f"ไม่พบข้อมูลออนไลน์สำหรับรหัส {code}"}), 404
 
     update_movie_metadata(movie_id, meta)
+    invalidate_library_caches()
     return jsonify({"success": True, "metadata": meta})
 
 @app.route('/api/admin/metadata/batch-fetch', methods=['POST'])
@@ -2367,7 +2434,7 @@ def api_stop_batch_metadata():
 @app.route('/api/admin/metadata/status')
 @admin_required
 def api_metadata_status():
-    return jsonify(meta_fetch_state)
+    return jsonify(get_fetch_state())
 
 # ==================== AUTO-SCAN SCHEDULER ROUTES ====================
 
@@ -2409,19 +2476,17 @@ def api_scan_status():
 @app.route('/api/admin/backup/download-db')
 @admin_required
 def api_admin_backup_download_db():
-    import tempfile
-    from flask import after_this_request
     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
     tmp_dir = tempfile.gettempdir()
-    backup_path = os.path.join(tmp_dir, f"jav_library_backup_{ts}.sql")
+    backup_path = os.path.join(tmp_dir, f"jav_library_backup_{ts}_{threading.get_ident()}.sql")
 
     conn = get_db()
-    cursor = conn.cursor()
     tables = [
         "movies", "watch_history", "favorites", "saved_clips",
         "scene_markers", "actress_profiles", "playlists", "playlist_movies", "settings"
     ]
     try:
+        cursor = conn.cursor()
         with open(backup_path, "w", encoding="utf-8") as f:
             f.write(f"-- Japan Cinema Hub MySQL Backup ({ts})\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS=0;\n\n")
             for tbl in tables:
@@ -2440,50 +2505,63 @@ def api_admin_backup_download_db():
                         f.write(f"INSERT INTO `{tbl}` ({cols_sql}) VALUES ({', '.join(vals)});\n")
                     f.write("\n")
             f.write("SET FOREIGN_KEY_CHECKS=1;\n")
+    except Exception:
+        if os.path.exists(backup_path):
+            try:
+                os.remove(backup_path)
+            except OSError:
+                pass
+        raise
     finally:
         conn.close()
 
-    @after_this_request
-    def _cleanup_temp_backup(response):
+    def _stream_and_cleanup():
         try:
-            if os.path.exists(backup_path):
-                os.remove(backup_path)
-        except OSError:
-            pass
-        return response
+            with open(backup_path, "rb") as f:
+                while True:
+                    chunk = f.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            try:
+                if os.path.exists(backup_path):
+                    os.remove(backup_path)
+            except OSError:
+                pass
 
-    return send_file(
-        backup_path,
-        as_attachment=True,
-        download_name=f"jav_library_backup_{ts}.sql",
-        mimetype="application/sql"
+    return Response(
+        _stream_and_cleanup(),
+        mimetype="application/sql",
+        headers={"Content-Disposition": f"attachment; filename=jav_library_backup_{ts}.sql"}
     )
 
 @app.route('/api/admin/backup/export-json')
 @admin_required
 def api_admin_backup_export_json():
-    import json
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_id, movie_id, created_at FROM favorites")
-    favorites = [dict(r) for r in cursor.fetchall()]
-    cursor.execute("SELECT user_id, movie_id, created_at FROM saved_clips")
-    saved_clips = [dict(r) for r in cursor.fetchall()]
-    cursor.execute("SELECT id, user_id, title, description, cover_movie_id, created_at FROM playlists")
-    playlists = [dict(r) for r in cursor.fetchall()]
-    cursor.execute("SELECT playlist_id, movie_id, added_at FROM playlist_movies")
-    playlist_movies = [dict(r) for r in cursor.fetchall()]
-    cursor.execute("SELECT user_id, movie_id, time_sec, label, created_at FROM scene_markers")
-    scene_markers = [dict(r) for r in cursor.fetchall()]
-    cursor.execute("SELECT user_id, movie_id, `current_time`, duration, percent, last_watched FROM watch_history")
-    watch_history = [dict(r) for r in cursor.fetchall()]
-    cursor.execute("""
-    SELECT id, rating, notes, tags, is_hidden
-    FROM movies
-    WHERE COALESCE(rating, 0) > 0 OR COALESCE(notes, '') != '' OR COALESCE(tags, '') != '' OR COALESCE(is_hidden, 0) = 1
-    """)
-    movie_user_meta = [dict(r) for r in cursor.fetchall()]
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id, movie_id, created_at FROM favorites")
+        favorites = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT user_id, movie_id, created_at FROM saved_clips")
+        saved_clips = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT id, user_id, title, description, cover_movie_id, created_at FROM playlists")
+        playlists = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT playlist_id, movie_id, added_at FROM playlist_movies")
+        playlist_movies = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT user_id, movie_id, time_sec, label, created_at FROM scene_markers")
+        scene_markers = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("SELECT user_id, movie_id, `current_time`, duration, percent, last_watched FROM watch_history")
+        watch_history = [dict(r) for r in cursor.fetchall()]
+        cursor.execute("""
+        SELECT id, rating, notes, tags, is_hidden
+        FROM movies
+        WHERE COALESCE(rating, 0) > 0 OR COALESCE(notes, '') != '' OR COALESCE(tags, '') != '' OR COALESCE(is_hidden, 0) = 1
+        """)
+        movie_user_meta = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
 
     payload = {
         "exported_at": datetime.now().isoformat(),
@@ -2509,68 +2587,76 @@ def api_admin_backup_import_json():
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return jsonify({"success": False, "error": "รูปแบบไฟล์ JSON ไม่ถูกต้อง"}), 400
-    conn = get_db()
-    cursor = conn.cursor()
-    restored = {"favorites": 0, "saved_clips": 0, "playlists": 0, "scene_markers": 0, "movie_user_meta": 0}
+    restored = {"favorites": 0, "saved_clips": 0, "playlists": 0, "scene_markers": 0, "watch_history": 0, "movie_user_meta": 0}
     try:
-        now_ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        for f in payload.get('favorites', []):
-            if f.get('movie_id'):
-                cursor.execute("INSERT IGNORE INTO favorites (user_id, movie_id, created_at) VALUES (?, ?, ?)", (int(f.get('user_id') or 1), f['movie_id'], f.get('created_at') or now_ts))
-                restored["favorites"] += 1
-        for s in payload.get('saved_clips', []):
-            if s.get('movie_id'):
-                cursor.execute("INSERT IGNORE INTO saved_clips (user_id, movie_id, created_at) VALUES (?, ?, ?)", (int(s.get('user_id') or 1), s['movie_id'], s.get('created_at') or now_ts))
-                restored["saved_clips"] += 1
-        for p in payload.get('playlists', []):
-            if p.get('id') and p.get('title'):
-                cursor.execute(
-                    "INSERT IGNORE INTO playlists (id, user_id, title, description, cover_movie_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (p['id'], int(p.get('user_id') or 1), p['title'], p.get('description', ''), p.get('cover_movie_id', ''), p.get('created_at') or now_ts)
-                )
-                restored["playlists"] += 1
-        for pm in payload.get('playlist_movies', []):
-            if pm.get('playlist_id') and pm.get('movie_id'):
-                cursor.execute("INSERT IGNORE INTO playlist_movies (playlist_id, movie_id, added_at) VALUES (?, ?, ?)", (pm['playlist_id'], pm['movie_id'], pm.get('added_at') or now_ts))
-        for m in payload.get('scene_markers', []):
-            if m.get('movie_id') is not None and m.get('time_sec') is not None:
-                cursor.execute(
-                    "INSERT INTO scene_markers (user_id, movie_id, time_sec, label, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (int(m.get('user_id') or 1), m['movie_id'], float(m['time_sec']), m.get('label', ''), m.get('created_at') or now_ts)
-                )
-                restored["scene_markers"] += 1
-        for mm in payload.get('movie_user_meta', []):
-            if mm.get('id'):
-                cursor.execute(
-                    "UPDATE movies SET rating = ?, notes = ?, tags = ?, is_hidden = ? WHERE id = ?",
-                    (int(mm.get('rating') or 0), mm.get('notes', ''), mm.get('tags', ''), int(mm.get('is_hidden') or 0), mm['id'])
-                )
-                restored["movie_user_meta"] += 1
-        conn.commit()
+        with get_db() as conn:
+            cursor = conn.cursor()
+            now_ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            for f in (payload.get('favorites') if isinstance(payload.get('favorites'), list) else []):
+                if isinstance(f, dict) and f.get('movie_id'):
+                    cursor.execute("INSERT IGNORE INTO favorites (user_id, movie_id, created_at) VALUES (?, ?, ?)", (safe_int(f.get('user_id'), 1), f['movie_id'], f.get('created_at') or now_ts))
+                    restored["favorites"] += 1
+            for s in (payload.get('saved_clips') if isinstance(payload.get('saved_clips'), list) else []):
+                if isinstance(s, dict) and s.get('movie_id'):
+                    cursor.execute("INSERT IGNORE INTO saved_clips (user_id, movie_id, created_at) VALUES (?, ?, ?)", (safe_int(s.get('user_id'), 1), s['movie_id'], s.get('created_at') or now_ts))
+                    restored["saved_clips"] += 1
+            for p in (payload.get('playlists') if isinstance(payload.get('playlists'), list) else []):
+                if isinstance(p, dict) and p.get('id') and p.get('title'):
+                    cursor.execute(
+                        "INSERT IGNORE INTO playlists (id, user_id, title, description, cover_movie_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                        (p['id'], safe_int(p.get('user_id'), 1), p['title'], p.get('description', ''), p.get('cover_movie_id', ''), p.get('created_at') or now_ts)
+                    )
+                    restored["playlists"] += 1
+            for pm in (payload.get('playlist_movies') if isinstance(payload.get('playlist_movies'), list) else []):
+                if isinstance(pm, dict) and pm.get('playlist_id') and pm.get('movie_id'):
+                    cursor.execute("INSERT IGNORE INTO playlist_movies (playlist_id, movie_id, added_at) VALUES (?, ?, ?)", (pm['playlist_id'], pm['movie_id'], pm.get('added_at') or now_ts))
+            for m in (payload.get('scene_markers') if isinstance(payload.get('scene_markers'), list) else []):
+                if isinstance(m, dict) and m.get('movie_id') is not None and m.get('time_sec') is not None:
+                    cursor.execute(
+                        "INSERT INTO scene_markers (user_id, movie_id, time_sec, label, created_at) VALUES (?, ?, ?, ?, ?)",
+                        (safe_int(m.get('user_id'), 1), m['movie_id'], float(m['time_sec']), m.get('label', ''), m.get('created_at') or now_ts)
+                    )
+                    restored["scene_markers"] += 1
+            for wh in (payload.get('watch_history') if isinstance(payload.get('watch_history'), list) else []):
+                if isinstance(wh, dict) and wh.get('movie_id'):
+                    cursor.execute(
+                        """
+                        INSERT IGNORE INTO watch_history (user_id, movie_id, `current_time`, duration, percent, last_watched)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (safe_int(wh.get('user_id'), 1), wh['movie_id'], float(wh.get('current_time') or 0), float(wh.get('duration') or 0), float(wh.get('percent') or 0), wh.get('last_watched') or now_ts)
+                    )
+                    restored["watch_history"] += 1
+            for mm in (payload.get('movie_user_meta') if isinstance(payload.get('movie_user_meta'), list) else []):
+                if isinstance(mm, dict) and mm.get('id'):
+                    cursor.execute(
+                        "UPDATE movies SET rating = ?, notes = ?, tags = ?, is_hidden = ? WHERE id = ?",
+                        (safe_int(mm.get('rating'), 0), mm.get('notes', ''), mm.get('tags', ''), safe_int(mm.get('is_hidden'), 0), mm['id'])
+                    )
+                    restored["movie_user_meta"] += 1
     except Exception as e:
-        conn.rollback()
-        conn.close()
         return jsonify({"success": False, "error": str(e)}), 500
-    conn.close()
+    invalidate_library_caches()
     return jsonify({"success": True, "restored": restored, "message": "นำเข้าข้อมูลสำรองเรียบร้อยแล้ว"})
 
 def get_local_ip():
     """Detect the actual LAN IP address of this machine"""
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(('192.168.0.19', 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(('192.168.0.19', 80))
+            return s.getsockname()[0]
     except Exception:
         return '192.168.0.35'
 
 if __name__ == '__main__':
     conn = get_db()
-    c = conn.cursor()
-    c.execute("SELECT COUNT(*) FROM movies")
-    count = c.fetchone()[0]
-    conn.close()
+    try:
+        c = conn.cursor()
+        c.execute("SELECT COUNT(*) FROM movies")
+        row = c.fetchone()
+        count = int(row[0]) if row else 0
+    finally:
+        conn.close()
     
     if count == 0:
         print("Empty library detected, starting initial scan...")

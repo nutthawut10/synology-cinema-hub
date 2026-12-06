@@ -12,16 +12,15 @@ import hashlib
 import time
 import threading
 from config import (
-    NAS_MEDIA_PATH, NAS_MEDIA_PATH_UNC, THUMBNAILS_DIR,
     VIDEO_EXTENSIONS, IMAGE_EXTENSIONS, SUBTITLE_EXTENSIONS
 )
-from database import save_movies_batch, set_setting, get_setting, get_db
+from database import save_movies_batch, set_setting, get_db
 from nas_connector import nas_manager
 
 KNOWN_ACTRESSES = [
     "Aika Yumeno", "Mei Itsukaichi", "Sakura Miura", "Shoko Takahashi",
     "Remu Suzumori", "Riri Nanatsumori", "Saeko Matsushita", "Yuna Hayashi",
-    "Yuka Miyoshi", "Yotsuha Komonato", "Yotsuha Kominato", "Tiny Yajie",
+    "Yuka Miyoshi", "Yotsuha Kominato", "Tiny Yajie",
     "Eimi Fukada", "Yua Mikami", "Kana Momonogi", "Tsukasa Aoi",
     "Arina Hashimoto", "Karen Kaede", "Minami Aizawa", "Rion",
     "Suzu Honjo", "Akari Mitani", "Hibiki Otsuki", "Julia",
@@ -30,9 +29,14 @@ KNOWN_ACTRESSES = [
     "Yuna Hasegawa", "Aya Sasakura", "Komatsu Sora", "Iroha Hakata",
     "Hana Kuraki", "Rei Kamiki", "Rea Maruishi", "Tsumugi Akari",
     "Miyu Otori", "Nene Yoshitaka", "Moe Amatsuka", "Ruisa Totsuki",
-    "Hinako Mori", "Maiyuki Ito", "Mayuki Ito", "Saika Kawakita",
+    "Hinako Mori", "Mayuki Ito", "Saika Kawakita",
     "Mayu Okamoto", "Momo Sakura", "Miru", "Nao Jinguji",
-    "riho fujimori", "Riho Fujimori", "Mina Kitano", "julie", "Ai Hongo"
+    "Riho Fujimori", "Mina Kitano", "Julie", "Ai Hongo"
+]
+
+_KNOWN_ACTRESS_PATTERNS = [
+    (actress, re.compile(r'(?<![A-Za-z])' + re.escape(actress) + r'(?![A-Za-z])', re.IGNORECASE))
+    for actress in KNOWN_ACTRESSES
 ]
 
 THAI_ACTRESS_MAP = {
@@ -110,10 +114,11 @@ def extract_actress(rel_path, folder_name, file_name):
         return "Yotsuha Kominato"
     if re.search(r'(Yumeno\s+Aika|Yumeo\s+Aika|Yumino\s+Aika)', full_string, re.IGNORECASE):
         return "Aika Yumeno"
+    if re.search(r'Mai?yuki\s+Ito', full_string, re.IGNORECASE):
+        return "Mayuki Ito"
 
-    for actress in KNOWN_ACTRESSES:
-        pattern = r'(?<![A-Za-z])' + re.escape(actress) + r'(?![A-Za-z])'
-        if re.search(pattern, full_string, re.IGNORECASE):
+    for actress, pattern in _KNOWN_ACTRESS_PATTERNS:
+        if pattern.search(full_string):
             return actress
 
     for th_name, en_name in THAI_ACTRESS_MAP.items():
@@ -251,7 +256,7 @@ def run_library_scan():
     scan_state["progress_percent"] = 0
     
     base_dir = get_active_media_path()
-    if not os.path.exists(base_dir):
+    if not base_dir or not os.path.exists(base_dir):
         scan_state["is_scanning"] = False
         scan_state["status"] = "error"
         scan_state["error"] = f"Directory not found: {base_dir}"
@@ -349,14 +354,14 @@ def run_library_scan():
         set_setting("total_movies", str(total_count))
         
         scan_state["status"] = "completed"
-        scan_state["is_scanning"] = False
         return True
         
     except Exception as e:
         scan_state["status"] = "error"
         scan_state["error"] = str(e)
-        scan_state["is_scanning"] = False
         return False
+    finally:
+        scan_state["is_scanning"] = False
 
 def start_scan_async():
     thread = threading.Thread(target=run_library_scan, daemon=True)
@@ -368,15 +373,12 @@ def clean_orphaned_movies():
     if not active_path or not os.path.exists(active_path):
         # Abort cleanup if NAS share is offline/disconnected to avoid wiping the DB
         return 0
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, file_path FROM movies")
-    rows = cursor.fetchall()
-    removed = 0
-    for r in rows:
-        if not os.path.exists(r['file_path']):
-            cursor.execute("DELETE FROM movies WHERE id = ?", (r['id'],))
-            removed += 1
-    conn.commit()
-    conn.close()
-    return removed
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, file_path FROM movies")
+        rows = cursor.fetchall()
+        missing_ids = [(r['id'],) for r in rows if not r['file_path'] or not os.path.exists(r['file_path'])]
+        if missing_ids:
+            for i in range(0, len(missing_ids), 200):
+                cursor.executemany("DELETE FROM movies WHERE id = ?", missing_ids[i:i + 200])
+        return len(missing_ids)

@@ -8,7 +8,6 @@ import threading
 import time
 import shutil
 import tempfile
-from functools import lru_cache
 from flask import Response, request, send_file
 from config import THUMBNAILS_DIR, CACHE_DIR
 
@@ -67,36 +66,33 @@ def probe_video_duration(file_path):
     except Exception:
         return 0.0
 
+def _apply_stream_headers(resp, cache_control=None):
+    resp.headers['Accept-Ranges'] = 'bytes'
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    resp.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
+    resp.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
+    resp.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
+    resp.headers['X-Content-Type-Options'] = 'nosniff'
+    if cache_control:
+        resp.headers['Cache-Control'] = cache_control
+    return resp
+
 def stream_video_range(file_path):
     """
     HTTP 206 Partial Content video streaming for smooth seeking.
     Ensures strict CORS and Byte-Range conformance for mobile and desktop browsers.
     """
-    if not os.path.exists(file_path):
+    if not file_path or not os.path.exists(file_path):
         return Response("File not found", status=404)
         
     file_size = os.path.getsize(file_path)
     mime_type = get_mime_type(file_path)
     
     range_header = request.headers.get('Range', None)
-    if not range_header:
-        response = send_file(file_path, mimetype=mime_type, conditional=True)
-        response.headers['Accept-Ranges'] = 'bytes'
-        response.headers['Access-Control-Allow-Origin'] = '*'
-        response.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
-        response.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
-        response.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
-        return response
-        
-    match = re.search(r'bytes=(\d+)-(\d*)', range_header)
+    match = re.search(r'bytes=(\d+)-(\d*)', range_header) if range_header else None
     if not match:
         response = send_file(file_path, mimetype=mime_type, conditional=True)
-        response.headers['Accept-Ranges'] = 'bytes'
-        response.headers['Access-Control-Allow-Origin'] = '*'
-        response.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
-        response.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
-        response.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
-        return response
+        return _apply_stream_headers(response)
         
     start = int(match.group(1))
     end = int(match.group(2)) if match.group(2) else file_size - 1
@@ -124,15 +120,8 @@ def stream_video_range(file_path):
             data = f.read(content_length)
         resp = Response(data, status=206, mimetype=mime_type)
         resp.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
-        resp.headers['Accept-Ranges'] = 'bytes'
         resp.headers['Content-Length'] = str(len(data))
-        resp.headers['Cache-Control'] = 'public, max-age=3600'
-        resp.headers['Access-Control-Allow-Origin'] = '*'
-        resp.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
-        resp.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
-        resp.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
-        resp.headers['X-Content-Type-Options'] = 'nosniff'
-        return resp
+        return _apply_stream_headers(resp, cache_control='public, max-age=3600')
 
     def generate():
         with open(file_path, 'rb') as f:
@@ -149,15 +138,8 @@ def stream_video_range(file_path):
                 
     response = Response(generate(), status=206, mimetype=mime_type)
     response.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
-    response.headers['Accept-Ranges'] = 'bytes'
     response.headers['Content-Length'] = str(content_length)
-    response.headers['Cache-Control'] = 'public, max-age=3600'
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
-    response.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
-    response.headers['X-Content-Type-Options'] = 'nosniff'
-    return response
+    return _apply_stream_headers(response, cache_control='public, max-age=3600')
 
 class HLSStreamManager:
     """
@@ -171,9 +153,12 @@ class HLSStreamManager:
 
     def get_or_start_hls(self, movie_id, file_path, start_sec=0):
         safe_id = sanitize_id(movie_id)
-        if not safe_id:
+        if not safe_id or not file_path or not os.path.exists(file_path):
             return None, None
-        start_sec = max(0, int(float(start_sec or 0)))
+        try:
+            start_sec = max(0, int(float(start_sec or 0)))
+        except (ValueError, TypeError):
+            start_sec = 0
         movie_hls_dir = os.path.join(HLS_CACHE_DIR, safe_id)
         m3u8_path = os.path.join(movie_hls_dir, "master.m3u8")
         first_seg = os.path.join(movie_hls_dir, "seg-0.ts")
@@ -239,7 +224,11 @@ class HLSStreamManager:
                     m3u8_path
                 ])
 
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception as e:
+                    logger.warning(f"Failed to start HLS ffmpeg for {safe_id}: {e}")
+                    return None, None
                 self.sessions[safe_id] = {
                     "proc": proc,
                     "last_active": now,
@@ -322,13 +311,16 @@ def stream_remux_mp4(file_path, start_time="00:00:00"):
     """
     On-the-fly fast remuxing into fragmented MP4 for Safari / iOS / MKV audio fix.
     """
-    if not os.path.exists(file_path):
+    if not file_path or not os.path.exists(file_path):
         return Response("File not found", status=404)
+    start_str = str(start_time or "00:00:00").strip()
+    if not re.match(r'^(\d{1,2}:\d{2}:\d{2}(\.\d+)?|\d+(\.\d+)?)$', start_str):
+        start_str = "00:00:00"
     ext = os.path.splitext(file_path)[1].lower()
     vcodec = ['libx264', '-preset', 'ultrafast', '-crf', '23'] if ext == '.wmv' else ['copy']
     cmd = [
         'ffmpeg',
-        '-ss', str(start_time),
+        '-ss', start_str,
         '-i', file_path,
         '-map', '0:v:0',
         '-map', '0:a:0?',
@@ -340,8 +332,11 @@ def stream_remux_mp4(file_path, start_time="00:00:00"):
         '-f', 'mp4',
         'pipe:1'
     ]
-    
-    process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        logger.warning(f"Failed to start remux ffmpeg: {e}")
+        return Response("Transcoder unavailable", status=503)
     
     def generate():
         try:
@@ -369,16 +364,21 @@ def extract_preview_frame(movie_id, file_path, timestamp_sec):
     Fast keyframe thumbnail extraction for YouTube-style timeline hover scrub preview.
     Uses 5-second buckets and local SSD cache for instant repeat hovers.
     """
-    if not file_path or not os.path.exists(file_path):
+    safe_id = sanitize_id(movie_id)
+    if not safe_id or not file_path or not os.path.exists(file_path):
         return None
-    bucket = max(0, (int(float(timestamp_sec or 0)) // 5) * 5)
-    cached_preview = os.path.join(PREVIEW_CACHE_DIR, f"{movie_id}_{bucket}.jpg")
+    try:
+        bucket = max(0, (int(float(timestamp_sec or 0)) // 5) * 5)
+    except (ValueError, TypeError):
+        bucket = 0
+    cached_preview = os.path.join(PREVIEW_CACHE_DIR, f"{safe_id}_{bucket}.jpg")
     if os.path.exists(cached_preview) and os.path.getsize(cached_preview) > 200:
         return cached_preview
 
     acquired = preview_semaphore.acquire(timeout=2.5)
     if not acquired:
         return None
+    tmp_preview = os.path.join(PREVIEW_CACHE_DIR, f"{safe_id}_{bucket}.{threading.get_ident()}.tmp.jpg")
     try:
         if os.path.exists(cached_preview) and os.path.getsize(cached_preview) > 200:
             return cached_preview
@@ -390,14 +390,20 @@ def extract_preview_frame(movie_id, file_path, timestamp_sec):
             '-frames:v', '1',
             '-vf', 'scale=240:-1',
             '-q:v', '5',
-            '-y', cached_preview
+            '-y', tmp_preview
         ]
         subprocess.run(cmd, capture_output=True, timeout=5)
-        if os.path.exists(cached_preview) and os.path.getsize(cached_preview) > 200:
+        if os.path.exists(tmp_preview) and os.path.getsize(tmp_preview) > 200:
+            os.replace(tmp_preview, cached_preview)
             return cached_preview
     except Exception:
         pass
     finally:
+        if os.path.exists(tmp_preview):
+            try:
+                os.remove(tmp_preview)
+            except OSError:
+                pass
         preview_semaphore.release()
     return None
 
@@ -471,9 +477,17 @@ def capture_frame_to_thumbnail(movie_id, file_path, timestamp_sec=120):
     """
     Capture a specific timestamp from the video and save as its thumbnail/poster.
     """
+    safe_id = sanitize_id(movie_id)
+    if not safe_id:
+        return False, "Invalid movie ID"
     if not file_path or not os.path.exists(file_path):
         return False, "ไม่พบไฟล์วิดีโอต้นฉบับบน NAS"
-    cached_thumb = os.path.join(THUMBNAILS_DIR, f"{movie_id}.jpg")
+    try:
+        timestamp_sec = max(0.0, float(timestamp_sec or 0))
+    except (ValueError, TypeError):
+        timestamp_sec = 120.0
+    cached_thumb = os.path.join(THUMBNAILS_DIR, f"{safe_id}.jpg")
+    tmp_thumb = os.path.join(THUMBNAILS_DIR, f"{safe_id}.{threading.get_ident()}.cap.tmp.jpg")
     try:
         hh = int(timestamp_sec // 3600)
         mm = int((timestamp_sec % 3600) // 60)
@@ -487,14 +501,21 @@ def capture_frame_to_thumbnail(movie_id, file_path, timestamp_sec=120):
             '-vframes', '1',
             '-q:v', '2',
             '-vf', 'scale=800:-1',
-            '-y', cached_thumb
+            '-y', tmp_thumb
         ]
         subprocess.run(cmd, capture_output=True, timeout=12)
-        if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 500:
+        if os.path.exists(tmp_thumb) and os.path.getsize(tmp_thumb) > 500:
+            os.replace(tmp_thumb, cached_thumb)
             return True, cached_thumb
         return False, "ไม่สามารถดึงภาพจากเวลานี้ได้"
     except Exception as e:
         return False, str(e)
+    finally:
+        if os.path.exists(tmp_thumb):
+            try:
+                os.remove(tmp_thumb)
+            except OSError:
+                pass
 
 def convert_srt_to_vtt(srt_path):
     if not srt_path or not os.path.exists(srt_path):
@@ -540,9 +561,10 @@ def convert_srt_to_vtt(srt_path):
 
 def extract_embedded_subtitle_vtt(movie_id, file_path):
     """Extract embedded subtitle stream (ASS/SRT/VTT) from MKV/MP4 into WebVTT and cache it."""
-    if not file_path or not os.path.exists(file_path):
+    safe_id = sanitize_id(movie_id)
+    if not safe_id or not file_path or not os.path.exists(file_path):
         return "WEBVTT\n\n"
-    cached_vtt = os.path.join(SUBTITLE_CACHE_DIR, f"{movie_id}.vtt")
+    cached_vtt = os.path.join(SUBTITLE_CACHE_DIR, f"{safe_id}.vtt")
     if os.path.exists(cached_vtt):
         try:
             if os.path.getsize(cached_vtt) > 50:
@@ -557,7 +579,7 @@ def extract_embedded_subtitle_vtt(movie_id, file_path):
         except Exception:
             pass
 
-    temp_vtt = cached_vtt + '.tmp'
+    temp_vtt = f"{cached_vtt}.{threading.get_ident()}.tmp"
     try:
         # First probe for specific subtitle stream (prefer 'tha' language if labeled)
         map_target = '0:s:0'

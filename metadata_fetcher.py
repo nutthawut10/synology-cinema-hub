@@ -30,14 +30,24 @@ meta_fetch_state = {
     "logs": []
 }
 
+_meta_lock = threading.Lock()
+_stop_event = threading.Event()
+
 def log_fetch(msg):
     ts = time.strftime("%H:%M:%S")
     entry = f"[{ts}] {msg}"
     print(entry)
-    meta_fetch_state["last_log"] = msg
-    meta_fetch_state["logs"].append(entry)
-    if len(meta_fetch_state["logs"]) > 50:
-        meta_fetch_state["logs"].pop(0)
+    with _meta_lock:
+        meta_fetch_state["last_log"] = msg
+        meta_fetch_state["logs"].append(entry)
+        if len(meta_fetch_state["logs"]) > 50:
+            meta_fetch_state["logs"].pop(0)
+
+def get_fetch_state():
+    with _meta_lock:
+        snapshot = dict(meta_fetch_state)
+        snapshot["logs"] = list(meta_fetch_state["logs"])
+        return snapshot
 
 def extract_jav_code(raw_text):
     if not raw_text:
@@ -170,76 +180,61 @@ def fetch_metadata_for_code(code):
     return result if has_data else None
 
 def update_movie_metadata(movie_id, meta):
-    """Save fetched metadata into SQLite database"""
+    """Save fetched metadata into MySQL database"""
     if not movie_id or not meta:
         return False
-    conn = get_db()
-    cursor = conn.cursor()
 
-    fields = []
-    params = []
-
-    if meta.get("description"):
-        fields.append("description = ?")
-        params.append(meta["description"])
-    if meta.get("studio"):
-        fields.append("studio = ?")
-        params.append(meta["studio"])
-    if meta.get("release_date"):
-        fields.append("release_date = ?")
-        params.append(meta["release_date"])
-    if meta.get("director"):
-        fields.append("director = ?")
-        params.append(meta["director"])
-    if meta.get("series"):
-        fields.append("series = ?")
-        params.append(meta["series"])
-    if meta.get("tags"):
-        fields.append("tags = ?")
-        params.append(meta["tags"])
-    if meta.get("title"):
-        # If existing title was just filename or code, upgrade to full official title
+    with get_db() as conn:
+        cursor = conn.cursor()
         cursor.execute("SELECT title, code FROM movies WHERE id = ?", (movie_id,))
         row = cursor.fetchone()
-        if row and (row['title'] == row['code'] or len(row['title']) < len(meta['title'])):
-            fields.append("title = ?")
-            params.append(meta["title"])
+        if not row:
+            return False
 
-    fields.append("meta_fetched = 1")
-    fields.append("updated_at = CURRENT_TIMESTAMP")
+        fields = []
+        params = []
+        for col in ("description", "studio", "release_date", "director", "series", "tags"):
+            if meta.get(col):
+                fields.append(f"{col} = ?")
+                params.append(meta[col])
 
-    cursor.execute("SELECT code FROM movies WHERE id = ?", (movie_id,))
-    r = cursor.fetchone()
-    code = r['code'] if r else None
+        if meta.get("title"):
+            existing_title = row.get("title") or ""
+            existing_code = row.get("code") or ""
+            if existing_title == existing_code or len(existing_title) < len(meta["title"]):
+                fields.append("title = ?")
+                params.append(meta["title"])
 
-    if code:
-        sql = f"UPDATE movies SET {', '.join(fields)} WHERE code = ? OR id = ?"
-        params.extend([code, movie_id])
-    else:
-        sql = f"UPDATE movies SET {', '.join(fields)} WHERE id = ?"
-        params.append(movie_id)
+        fields.append("meta_fetched = 1")
+        fields.append("updated_at = CURRENT_TIMESTAMP")
 
-    cursor.execute(sql, params)
-    conn.commit()
-    conn.close()
+        code = row.get("code")
+        if code:
+            sql = f"UPDATE movies SET {', '.join(fields)} WHERE code = ? OR id = ?"
+            params.extend([code, movie_id])
+        else:
+            sql = f"UPDATE movies SET {', '.join(fields)} WHERE id = ?"
+            params.append(movie_id)
+
+        cursor.execute(sql, params)
     return True
-
-_meta_lock = threading.Lock()
 
 def run_batch_fetch_thread(limit=1000):
     try:
         conn = get_db()
-        cursor = conn.cursor()
-        # Find movies with valid code that haven't fetched metadata yet (newest first)
-        cursor.execute("""
-        SELECT id, code, title, file_name 
-        FROM movies 
-        WHERE (code != '' AND code IS NOT NULL) AND (COALESCE(meta_fetched, 0) = 0 OR COALESCE(description, '') = '')
-        ORDER BY COALESCE(file_mtime, 0) DESC
-        LIMIT ?
-        """, (limit,))
-        rows = [dict(r) for r in cursor.fetchall()]
-        conn.close()
+        try:
+            cursor = conn.cursor()
+            # Find movies with valid code that haven't fetched metadata yet (newest first)
+            cursor.execute("""
+            SELECT id, code, title, file_name 
+            FROM movies 
+            WHERE (code != '' AND code IS NOT NULL) AND (COALESCE(meta_fetched, 0) = 0 OR COALESCE(description, '') = '')
+            ORDER BY COALESCE(file_mtime, 0) DESC
+            LIMIT ?
+            """, (limit,))
+            rows = [dict(r) for r in cursor.fetchall()]
+        finally:
+            conn.close()
 
         meta_fetch_state["total"] = len(rows)
         meta_fetch_state["current"] = 0
@@ -247,7 +242,7 @@ def run_batch_fetch_thread(limit=1000):
         log_fetch(f"เริ่มดึงข้อมูล Description จากอินเทอร์เน็ตจำนวน {len(rows)} เรื่อง...")
 
         for row in rows:
-            if not meta_fetch_state["is_fetching"]:
+            if not meta_fetch_state["is_fetching"] or _stop_event.is_set():
                 log_fetch("การดึงข้อมูลถูกยกเลิกโดยผู้ใช้")
                 break
 
@@ -274,8 +269,10 @@ def run_batch_fetch_thread(limit=1000):
                 meta_fetch_state["failed"] += 1
                 log_fetch(f"[{meta_fetch_state['current']}/{meta_fetch_state['total']}] ข้อผิดพลาด {code}: {e}")
 
-            # Polite delay to prevent rate limiting
-            time.sleep(1.0)
+            # Polite interruptible delay to prevent rate limiting
+            if _stop_event.wait(1.0):
+                log_fetch("การดึงข้อมูลถูกยกเลิกโดยผู้ใช้")
+                break
     except Exception as e:
         log_fetch(f"เกิดข้อผิดพลาดในการดึงข้อมูล: {e}")
     finally:
@@ -287,6 +284,7 @@ def start_batch_fetch_async(limit=1000):
     with _meta_lock:
         if meta_fetch_state["is_fetching"]:
             return False
+        _stop_event.clear()
         meta_fetch_state["is_fetching"] = True
         meta_fetch_state["running"] = True
         meta_fetch_state["success"] = 0
@@ -297,5 +295,6 @@ def start_batch_fetch_async(limit=1000):
     return True
 
 def stop_batch_fetch():
+    _stop_event.set()
     meta_fetch_state["is_fetching"] = False
     meta_fetch_state["running"] = False

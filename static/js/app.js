@@ -1,28 +1,73 @@
-let currentFilter = {
-    search: '',
-    actress: '',
-    collection: '',
-    studio: '',
-    min_rating: 0,
-    folder_path: '',
-    quality: '',
-    sub_thai: '',
-    uncensored: '',
-    favorites: '',
-    saved: '',
-    history: '',
-    playlist: '',
-    sort: 'newest',
-    page: 1,
-    per_page: 25
-};
+function createDefaultFilter() {
+    return {
+        search: '',
+        actress: '',
+        collection: '',
+        studio: '',
+        min_rating: 0,
+        folder_path: '',
+        quality: '',
+        sub_thai: '',
+        uncensored: '',
+        favorites: '',
+        saved: '',
+        history: '',
+        playlist: '',
+        sort: 'newest',
+        page: 1,
+        per_page: 25
+    };
+}
 
+let currentFilter = createDefaultFilter();
 let searchTimeout = null;
+let actressSearchTimeout = null;
 let movieFetchAbortController = null;
+let folderFetchAbortController = null;
+let actressHubAbortController = null;
 let currentMoviesCache = [];
 let currentParentFolderPath = null;
 let foldersExpanded = false;
 let currentFolderSort = 'newest';
+let nasStatusTimer = null;
+let scanPollerTimer = null;
+let nasCheckInFlight = false;
+let scanPollInFlight = false;
+
+const RESCAN_BTN_IDLE_HTML = `
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/>
+    </svg>
+    <span>สแกน</span>
+`;
+
+function $id(id) {
+    return document.getElementById(id);
+}
+
+function setText(id, val) {
+    const el = $id(id);
+    if (el) el.innerText = val;
+}
+
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/[&<>'"]/g,
+        (tag) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
+    );
+}
+
+function escapeJs(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '\\x3c')
+        .replace(/>/g, '\\x3e')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
+}
 
 document.addEventListener('DOMContentLoaded', () => {
     // Lock Mobile Pinch-to-Zoom & Browser Page Zoom (Native iOS / Android App Feel)
@@ -40,6 +85,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
     }
+
     const urlParams = new URLSearchParams(window.location.search);
     if (urlParams.get('actress')) {
         currentFilter.actress = urlParams.get('actress');
@@ -52,22 +98,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (window.location.hash === '#folder-browser-section') {
         toggleFolderGridVisibility(true);
     }
+
     const initFilter = urlParams.get('filter');
     if (initFilter) {
-        if (initFilter === 'sub_thai') currentFilter.sub_thai = '1';
-        else if (initFilter === 'uncensored') currentFilter.uncensored = '1';
-        else if (initFilter === '4k') currentFilter.quality = '4K';
-        else if (initFilter === '1080p') currentFilter.quality = '1080p';
-        else if (initFilter === '720p') currentFilter.quality = '720p';
-        else if (initFilter === 'favorites') currentFilter.favorites = '1';
-        else if (initFilter === 'saved') currentFilter.saved = '1';
-        else if (initFilter === 'history') {
-            currentFilter.history = '1';
-            const clearHistBtn = document.getElementById('btn-clear-history');
-            if (clearHistBtn) clearHistBtn.style.display = 'inline-flex';
-        }
-
-        document.querySelectorAll('.filter-btn').forEach(t => {
+        applyFilterFlags(initFilter);
+        document.querySelectorAll('.filter-btn').forEach((t) => {
             t.classList.toggle('active', t.dataset.filter === initFilter);
         });
     }
@@ -81,23 +116,37 @@ document.addEventListener('DOMContentLoaded', () => {
     loadMovies();
     setupEventListeners();
     setupScanStatusPoller();
-    
-    setInterval(checkNasStatus, 30000);
+
+    nasStatusTimer = setInterval(() => {
+        if (!document.hidden) checkNasStatus();
+    }, 30000);
+
+    window.addEventListener('pagehide', () => {
+        if (nasStatusTimer) clearInterval(nasStatusTimer);
+        if (scanPollerTimer) clearInterval(scanPollerTimer);
+        if (movieFetchAbortController) movieFetchAbortController.abort();
+        if (folderFetchAbortController) folderFetchAbortController.abort();
+        if (actressHubAbortController) actressHubAbortController.abort();
+    });
 });
 
 async function checkNasStatus() {
-    const dot = document.getElementById('nas-status-dot');
-    const text = document.getElementById('nas-status-text');
-    const pill = document.getElementById('nas-pill');
-    if (!dot || !text) return;
+    const dot = $id('nas-status-dot');
+    const text = $id('nas-status-text');
+    const pill = $id('nas-pill');
+    if (!dot || !text || nasCheckInFlight) return;
+    nasCheckInFlight = true;
 
     try {
         const res = await fetch('/api/nas-status');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         if (data.status === 'online') {
             dot.className = 'status-indicator';
-            text.innerText = `${data.ping_ms}ms`;
-            pill.title = `Synology NAS Connected (${data.synology_url}) | Path: ${data.media_path}`;
+            text.innerText = `${data.ping_ms ?? 0}ms`;
+            if (pill) {
+                pill.title = `Synology NAS Connected (${data.synology_url || ''}) | Path: ${data.media_path || ''}`;
+            }
         } else {
             dot.className = 'status-indicator offline';
             text.innerText = 'OFFLINE';
@@ -105,46 +154,52 @@ async function checkNasStatus() {
     } catch (e) {
         dot.className = 'status-indicator offline';
         text.innerText = 'ERR';
+    } finally {
+        nasCheckInFlight = false;
     }
 }
 
 async function loadStats() {
     try {
         const res = await fetch('/api/stats');
+        if (!res.ok) return;
         const data = await res.json();
-        document.getElementById('stat-total-movies').innerText = (data.total_movies || 0).toLocaleString();
-        document.getElementById('stat-total-storage').innerText = data.total_gb > 1000 ? `${data.total_tb} TB` : `${data.total_gb} GB`;
-        document.getElementById('stat-actresses').innerText = data.total_actresses || 0;
-        document.getElementById('stat-subthai').innerText = (data.total_sub_thai || 0).toLocaleString();
-        document.getElementById('stat-uncensored').innerText = (data.total_uncensored || 0).toLocaleString();
-        const statSaved = document.getElementById('stat-saved');
-        if (statSaved) statSaved.innerText = (data.total_saved || 0).toLocaleString();
-        const badgeSaved = document.getElementById('filter-saved-count');
+        setText('stat-total-movies', (data.total_movies || 0).toLocaleString());
+        setText('stat-total-storage', data.total_gb > 1000 ? `${data.total_tb} TB` : `${data.total_gb || 0} GB`);
+        setText('stat-actresses', (data.total_actresses || 0).toLocaleString());
+        setText('stat-subthai', (data.total_sub_thai || 0).toLocaleString());
+        setText('stat-uncensored', (data.total_uncensored || 0).toLocaleString());
+        setText('stat-saved', (data.total_saved || 0).toLocaleString());
+
+        const badgeSaved = $id('filter-saved-count');
         if (badgeSaved) {
-            badgeSaved.innerText = data.total_saved || 0;
-            badgeSaved.style.display = (data.total_saved && data.total_saved > 0) ? 'inline-block' : 'none';
+            const savedCount = data.total_saved || 0;
+            badgeSaved.innerText = savedCount;
+            badgeSaved.style.display = savedCount > 0 ? 'inline-block' : 'none';
         }
     } catch (e) {
-        console.error(e);
+        console.error('Failed to load stats:', e);
     }
 }
 
 async function loadCollections() {
-    const sel = document.getElementById('collection-select');
+    const sel = $id('collection-select');
     if (!sel) return;
     try {
         const res = await fetch('/api/collections');
+        if (!res.ok) return;
         const data = await res.json();
-        let html = `<option value="">ทุกหมวดหมู่ (All Sets)</option>`;
-        (data.collections || []).forEach(c => {
-            html += `<option value="${escapeHtml(c.collection)}">${escapeHtml(c.collection)} (${c.count})</option>`;
+        let html = '<option value="">ทุกหมวดหมู่ (All Sets)</option>';
+        (data.collections || []).forEach((c) => {
+            html += `<option value="${escapeHtml(c.collection)}">${escapeHtml(c.collection)} (${Number(c.count) || 0})</option>`;
         });
         sel.innerHTML = html;
-        const studioSel = document.getElementById('studio-select');
+
+        const studioSel = $id('studio-select');
         if (studioSel) {
-            let sHtml = `<option value="">ทุกค่ายหนัง (All Studios)</option>`;
-            (data.studios || []).forEach(s => {
-                sHtml += `<option value="${escapeHtml(s.studio)}">${escapeHtml(s.studio)} (${s.count})</option>`;
+            let sHtml = '<option value="">ทุกค่ายหนัง (All Studios)</option>';
+            (data.studios || []).forEach((s) => {
+                sHtml += `<option value="${escapeHtml(s.studio)}">${escapeHtml(s.studio)} (${Number(s.count) || 0})</option>`;
             });
             studioSel.innerHTML = sHtml;
         }
@@ -152,10 +207,11 @@ async function loadCollections() {
 }
 
 async function loadActresses() {
-    const container = document.getElementById('actress-list');
+    const container = $id('actress-list');
     if (!container) return;
     try {
         const res = await fetch('/api/actresses');
+        if (!res.ok) return;
         const data = await res.json();
         if (!data.actresses || data.actresses.length === 0) {
             container.innerHTML = '';
@@ -168,25 +224,26 @@ async function loadActresses() {
             </div>
         `;
 
-        data.actresses.forEach(a => {
+        data.actresses.forEach((a) => {
             const active = currentFilter.actress === a.actress ? 'active' : '';
+            const count = a.movie_count ?? a.count ?? 0;
             html += `
                 <div class="actress-pill ${active}" onclick="filterByActress('${escapeJs(a.actress)}')">
-                    <img class="actress-thumb" src="/poster/${a.sample_movie_id}" loading="lazy" decoding="async" alt="${escapeHtml(a.actress)}">
+                    <img class="actress-thumb" src="/poster/${encodeURIComponent(a.sample_movie_id || '')}" loading="lazy" decoding="async" alt="${escapeHtml(a.actress)}">
                     <span class="actress-pill-name">${escapeHtml(a.actress)}</span>
-                    <span class="actress-pill-count">${a.movie_count ?? a.count ?? 0}</span>
+                    <span class="actress-pill-count">${Number(count) || 0}</span>
                 </div>
             `;
         });
         container.innerHTML = html;
     } catch (e) {
-        console.error(e);
+        console.error('Failed to load actresses:', e);
     }
 }
 
 function updateActiveActressBadge(actressName) {
-    const badge = document.getElementById('active-actress-badge');
-    const txt = document.getElementById('active-actress-text');
+    const badge = $id('active-actress-badge');
+    const txt = $id('active-actress-text');
     if (!badge || !txt) return;
     if (actressName) {
         badge.style.display = 'inline-flex';
@@ -198,9 +255,9 @@ function updateActiveActressBadge(actressName) {
 }
 
 function filterByActress(actressName) {
-    currentFilter.actress = actressName;
+    currentFilter.actress = actressName || '';
     currentFilter.page = 1;
-    updateActiveActressBadge(actressName);
+    updateActiveActressBadge(currentFilter.actress);
     loadActresses();
     loadMovies();
 }
@@ -208,77 +265,87 @@ function filterByActress(actressName) {
 // ==================== NAS FOLDER EXPLORER ====================
 
 async function loadFolderExplorer(path = '') {
-    const grid = document.getElementById('folders-grid');
-    const crumbsEl = document.getElementById('folder-breadcrumbs');
-    const upBtn = document.getElementById('btn-folder-up');
-    const summaryEl = document.getElementById('folder-summary-stat');
-    const activeBadge = document.getElementById('active-folder-badge');
-    const activeText = document.getElementById('active-folder-text');
+    const grid = $id('folders-grid');
+    const crumbsEl = $id('folder-breadcrumbs');
+    const upBtn = $id('btn-folder-up');
+    const summaryEl = $id('folder-summary-stat');
+    const activeBadge = $id('active-folder-badge');
+    const activeText = $id('active-folder-text');
 
     if (!grid) return;
 
-    // Update active folder chip in catalog toolbar
-    if (path) {
-        activeBadge.style.display = 'inline-flex';
-        activeText.innerText = path.split('/').pop();
-        activeBadge.title = `โฟลเดอร์: ${path}`;
-    } else {
-        activeBadge.style.display = 'none';
+    if (activeBadge && activeText) {
+        if (path) {
+            activeBadge.style.display = 'inline-flex';
+            activeText.innerText = path.split('/').pop() || path;
+            activeBadge.title = `โฟลเดอร์: ${path}`;
+        } else {
+            activeBadge.style.display = 'none';
+        }
     }
 
+    if (folderFetchAbortController) folderFetchAbortController.abort();
+    const controller = new AbortController();
+    folderFetchAbortController = controller;
+
     try {
-        const res = await fetch(`/api/folders?path=${encodeURIComponent(path)}&sort=${encodeURIComponent(currentFolderSort)}`);
+        const res = await fetch(
+            `/api/folders?path=${encodeURIComponent(path)}&sort=${encodeURIComponent(currentFolderSort)}`,
+            { signal: controller.signal }
+        );
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (controller.signal.aborted) return;
+
         currentParentFolderPath = data.parent_path;
 
-        // Up button visibility
         if (upBtn) {
             upBtn.style.display = data.current_path ? 'inline-flex' : 'none';
         }
 
-        // Render breadcrumbs
-        if (crumbsEl && data.breadcrumbs) {
+        if (crumbsEl && Array.isArray(data.breadcrumbs)) {
             crumbsEl.innerHTML = data.breadcrumbs.map((b, idx) => {
                 const isLast = idx === data.breadcrumbs.length - 1;
-                const sep = idx > 0 ? `<span class="crumb-sep">›</span>` : '';
+                const sep = idx > 0 ? '<span class="crumb-sep">›</span>' : '';
                 return `
                     ${sep}
-                    <button class="crumb-item ${isLast ? 'active' : ''}" onclick="selectFolder('${escapeJs(b.path)}')" title="${escapeHtml(b.name)}">
+                    <button type="button" class="crumb-item ${isLast ? 'active' : ''}" onclick="selectFolder('${escapeJs(b.path)}')" title="${escapeHtml(b.name)}">
                         <span>${escapeHtml(b.name)}</span>
                     </button>
                 `;
             }).join('');
         }
 
-        // Summary text
-        const subCount = (data.subfolders || []).length;
+        const subfolders = data.subfolders || [];
         if (summaryEl) {
-            summaryEl.innerText = `${subCount} โฟลเดอร์ย่อย • รวม ${data.total_movies_in_tree.toLocaleString()} เรื่อง (${data.total_size_fmt})`;
+            const totalInTree = Number(data.total_movies_in_tree || 0).toLocaleString();
+            summaryEl.innerText = `${subfolders.length} โฟลเดอร์ย่อย • รวม ${totalInTree} เรื่อง (${data.total_size_fmt || '0 B'})`;
         }
 
-        // Populate quick jump dropdown
-        const jumpSelect = document.getElementById('folder-jump-select');
-        if (jumpSelect && data.subfolders) {
+        const jumpSelect = $id('folder-jump-select');
+        if (jumpSelect) {
             let opts = '<option value="">-- ไปยังโฟลเดอร์... --</option>';
-            data.subfolders.forEach(sf => {
+            subfolders.forEach((sf) => {
                 const isSel = sf.path === path ? 'selected' : '';
-                opts += `<option value="${escapeHtml(sf.path)}" ${isSel}>📁 ${escapeHtml(sf.name)} (${sf.movie_count} เรื่อง)</option>`;
+                opts += `<option value="${escapeHtml(sf.path)}" ${isSel}>📁 ${escapeHtml(sf.name)} (${Number(sf.movie_count) || 0} เรื่อง)</option>`;
             });
             jumpSelect.innerHTML = opts;
         }
 
-        if (!data.subfolders || data.subfolders.length === 0) {
+        if (subfolders.length === 0) {
+            const leafName = (data.current_path || '').split('/').pop() || 'Root';
             grid.innerHTML = `
-                <div style="grid-column: 1 / -1; padding: 14px 16px; background: var(--bg-body); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); display:flex; align-items:center; justify-content:space-between; color: var(--text-secondary); font-size: 13px;">
-                    <span>โฟลเดอร์ <strong>${escapeHtml(data.current_path.split('/').pop())}</strong> เป็นโฟลเดอร์ระดับสุดท้าย (แสดงรายการหนังทั้ง ${data.total_movies_in_tree} เรื่องด้านล่าง)</span>
-                    <button class="btn btn-sm" onclick="navigateFolderUp()">ย้อนกลับโฟลเดอร์ก่อนหน้า</button>
+                <div style="grid-column: 1 / -1; padding: 14px 16px; background: var(--bg-body); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; color: var(--text-secondary); font-size: 13px;">
+                    <span>โฟลเดอร์ <strong>${escapeHtml(leafName)}</strong> เป็นโฟลเดอร์ระดับสุดท้าย (แสดงรายการหนังทั้ง ${Number(data.total_movies_in_tree || 0)} เรื่องด้านล่าง)</span>
+                    <button type="button" class="btn btn-sm" onclick="navigateFolderUp()">ย้อนกลับโฟลเดอร์ก่อนหน้า</button>
                 </div>
             `;
             return;
         }
 
-        grid.innerHTML = data.subfolders.map(f => renderFolderCard(f)).join('');
+        grid.innerHTML = subfolders.map((f) => renderFolderCard(f)).join('');
     } catch (e) {
+        if (e && e.name === 'AbortError') return;
         console.error('Failed to load folders:', e);
     }
 }
@@ -290,59 +357,46 @@ function renderFolderCard(f) {
     if (samples.length >= 4) {
         previewHtml = `
             <div class="folder-collage-4">
-                <img src="/poster/${samples[0]}" loading="lazy" decoding="async" alt="">
-                <img src="/poster/${samples[1]}" loading="lazy" decoding="async" alt="">
-                <img src="/poster/${samples[2]}" loading="lazy" decoding="async" alt="">
-                <img src="/poster/${samples[3]}" loading="lazy" decoding="async" alt="">
+                ${samples.slice(0, 4).map((sid) => `<img src="/poster/${encodeURIComponent(sid)}" loading="lazy" decoding="async" alt="">`).join('')}
             </div>
         `;
     } else if (samples.length >= 2) {
         previewHtml = `
             <div class="folder-collage-2">
-                <img src="/poster/${samples[0]}" loading="lazy" decoding="async" alt="">
-                <img src="/poster/${samples[1]}" loading="lazy" decoding="async" alt="">
+                ${samples.slice(0, 2).map((sid) => `<img src="/poster/${encodeURIComponent(sid)}" loading="lazy" decoding="async" alt="">`).join('')}
             </div>
         `;
     } else if (samples.length === 1) {
-        previewHtml = `<img class="folder-single-img" src="/poster/${samples[0]}" loading="lazy" decoding="async" alt="">`;
+        previewHtml = `<img class="folder-single-img" src="/poster/${encodeURIComponent(samples[0])}" loading="lazy" decoding="async" alt="">`;
     } else {
-        previewHtml = `<div style="width:100%; height:100%; display:flex; align-items:center; justify-content:center; color:var(--text-muted);">Folder</div>`;
+        previewHtml = '<div style="width:100%; height:100%; display:flex; align-items:center; justify-content:center; color:var(--text-muted);">Folder</div>';
     }
 
+    const folderIconSvg = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
     const subDirBadge = f.subfolder_count > 0
-        ? `<span class="folder-type-pill">
-             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-             ${f.subfolder_count} โฟลเดอร์
-           </span>`
-        : `<span class="folder-type-pill">
-             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
-             Folder
-           </span>`;
+        ? `<span class="folder-type-pill">${folderIconSvg} ${Number(f.subfolder_count)} โฟลเดอร์</span>`
+        : `<span class="folder-type-pill">${folderIconSvg} Folder</span>`;
 
-    // If this folder contains just 1 movie, offer direct Play button overlay + open folder
-    let overlayHtml = '';
-    if (f.single_movie) {
-        overlayHtml = `
+    const overlayHtml = f.single_movie
+        ? `
             <div class="folder-quick-play">
-                <a href="/player/${f.single_movie.id}" class="btn btn-sm btn-primary" onclick="event.stopPropagation();">
+                <a href="/player/${encodeURIComponent(f.single_movie.id)}" class="btn btn-sm btn-primary" onclick="event.stopPropagation();">
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                     <span>เล่นทันที</span>
                 </a>
-                <button class="btn btn-sm" onclick="event.stopPropagation(); selectFolder('${escapeJs(f.path)}')">เปิดโฟลเดอร์</button>
+                <button type="button" class="btn btn-sm" onclick="event.stopPropagation(); selectFolder('${escapeJs(f.path)}')">เปิดโฟลเดอร์</button>
             </div>
-        `;
-    } else {
-        overlayHtml = `
+        `
+        : `
             <div class="folder-quick-play">
-                <span class="btn btn-sm btn-primary">เปิดโฟลเดอร์ (${f.movie_count} เรื่อง)</span>
+                <span class="btn btn-sm btn-primary">เปิดโฟลเดอร์ (${Number(f.movie_count) || 0} เรื่อง)</span>
             </div>
         `;
-    }
 
     const extraBadges = [];
-    if (f.has_sub_thai_count > 0) extraBadges.push(`<span style="color:var(--info);">ซับไทย ${f.has_sub_thai_count}</span>`);
-    if (f.uncensored_count > 0) extraBadges.push(`<span style="color:var(--accent);">ไร้เซ็น ${f.uncensored_count}</span>`);
-    const dateLabel = f.latest_date ? f.latest_date.slice(0, 10) : '';
+    if (f.has_sub_thai_count > 0) extraBadges.push(`<span style="color:var(--info);">ซับไทย ${Number(f.has_sub_thai_count)}</span>`);
+    if (f.uncensored_count > 0) extraBadges.push(`<span style="color:var(--accent);">ไร้เซ็น ${Number(f.uncensored_count)}</span>`);
+    const dateLabel = f.latest_date ? String(f.latest_date).slice(0, 10) : '';
 
     return `
         <div class="folder-card" onclick="selectFolder('${escapeJs(f.path)}')" title="${escapeHtml(f.name)} (อัปเดตล่าสุด: ${escapeHtml(f.latest_date || '-')})">
@@ -350,14 +404,14 @@ function renderFolderCard(f) {
                 ${previewHtml}
                 <div class="folder-preview-badges">
                     ${subDirBadge}
-                    <span class="folder-count-pill">${f.movie_count} เรื่อง</span>
+                    <span class="folder-count-pill">${Number(f.movie_count) || 0} เรื่อง</span>
                 </div>
                 ${overlayHtml}
             </div>
             <div class="folder-body">
                 <div class="folder-name">${escapeHtml(f.name)}</div>
                 <div class="folder-meta">
-                    <span>${f.size_fmt}${dateLabel ? ` • ${dateLabel}` : ''}</span>
+                    <span>${escapeHtml(f.size_fmt || '')}${dateLabel ? ` • ${escapeHtml(dateLabel)}` : ''}</span>
                     <div style="display:flex; gap:6px; font-weight:500;">
                         ${extraBadges.join(' • ')}
                     </div>
@@ -368,15 +422,15 @@ function renderFolderCard(f) {
 }
 
 function changeFolderSort(sortVal) {
-    currentFolderSort = sortVal;
+    currentFolderSort = sortVal || 'newest';
     loadFolderExplorer(currentFilter.folder_path);
 }
 
 function selectFolder(path) {
-    currentFilter.folder_path = path;
+    currentFilter.folder_path = path || '';
     currentFilter.page = 1;
     toggleFolderGridVisibility(true);
-    loadFolderExplorer(path);
+    loadFolderExplorer(currentFilter.folder_path);
     loadMovies();
 }
 
@@ -389,19 +443,15 @@ function navigateFolderUp() {
 }
 
 function toggleFolderGridVisibility(forceState = null) {
-    const wrapper = document.getElementById('folders-grid-wrapper');
-    const panel = document.getElementById('folder-browser-section');
-    const label = document.getElementById('toggle-folders-label');
-    const icon = document.getElementById('folder-toggle-icon');
-    const headChevron = document.getElementById('folder-chevron-head');
+    const wrapper = $id('folders-grid-wrapper');
+    const panel = $id('folder-browser-section');
+    const label = $id('toggle-folders-label');
+    const icon = $id('folder-toggle-icon');
+    const headChevron = $id('folder-chevron-head');
 
-    if (forceState === true) {
-        foldersExpanded = true;
-    } else if (forceState === false) {
-        foldersExpanded = false;
-    } else {
-        foldersExpanded = !foldersExpanded;
-    }
+    if (forceState === true) foldersExpanded = true;
+    else if (forceState === false) foldersExpanded = false;
+    else foldersExpanded = !foldersExpanded;
 
     if (wrapper) wrapper.style.display = foldersExpanded ? 'block' : 'none';
     if (panel) panel.classList.toggle('is-expanded', foldersExpanded);
@@ -411,25 +461,29 @@ function toggleFolderGridVisibility(forceState = null) {
 }
 
 function scrollToFolderSection(btn) {
-    document.querySelectorAll('.mob-nav-item').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
+    document.querySelectorAll('.mob-nav-item').forEach((b) => b.classList.remove('active'));
+    if (btn) btn.classList.add('active');
     toggleFolderGridVisibility(true);
-    const el = document.getElementById('folder-browser-section');
+    const el = $id('folder-browser-section');
     if (el) el.scrollIntoView({ behavior: 'smooth' });
 }
 
 // ==================== MOVIES CATALOG ====================
 
-async function loadMovies() {
+async function loadMovies(isRetry = false) {
     if (movieFetchAbortController) {
         movieFetchAbortController.abort();
     }
-    movieFetchAbortController = new AbortController();
+    const controller = new AbortController();
+    movieFetchAbortController = controller;
 
-    const grid = document.getElementById('movies-grid');
-    const loadingState = document.getElementById('loading-indicator');
+    const grid = $id('movies-grid');
+    const loadingState = $id('loading-indicator');
+    const paginationEl = $id('pagination-container');
+    if (!grid) return;
+
     grid.innerHTML = '';
-    loadingState.style.display = 'block';
+    if (loadingState) loadingState.style.display = 'block';
 
     const params = new URLSearchParams();
     if (currentFilter.search) params.set('search', currentFilter.search);
@@ -450,78 +504,86 @@ async function loadMovies() {
     params.set('per_page', currentFilter.per_page);
 
     try {
-        const res = await fetch(`/api/movies?${params.toString()}`, { signal: movieFetchAbortController.signal });
+        const res = await fetch(`/api/movies?${params.toString()}`, { signal: controller.signal });
         if (res.status === 401) {
             window.location.href = `/pin?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
             return;
         }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (controller.signal.aborted) return;
+
         if (data.pin_required) {
             window.location.href = `/pin?next=${encodeURIComponent(window.location.pathname + window.location.search)}`;
             return;
         }
-        loadingState.style.display = 'none';
+        if (loadingState) loadingState.style.display = 'none';
         currentMoviesCache = data.movies || [];
 
-        if (currentMoviesCache.length === 0 && currentFilter.page > 1 && data.total_pages > 0 && currentFilter.page > data.total_pages) {
+        if (!isRetry && currentMoviesCache.length === 0 && currentFilter.page > 1 && data.total_pages > 0 && currentFilter.page > data.total_pages) {
             currentFilter.page = data.total_pages;
-            return loadMovies();
+            return loadMovies(true);
         }
 
-        if (!data.movies || data.movies.length === 0) {
+        if (currentMoviesCache.length === 0) {
             grid.innerHTML = `
                 <div style="grid-column: 1 / -1; text-align: center; padding: 64px 20px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-md);">
                     <div style="font-size: 15px; font-weight: 600; margin-bottom: 6px;">ไม่พบรายการที่ตรงกับตัวกรอง</div>
                     <div style="color: var(--text-muted); font-size: 13px; margin-bottom: 16px;">ลองเปลี่ยนโฟลเดอร์ คำค้นหา หรือล้างตัวกรองเพื่อดูรายการทั้งหมด</div>
-                    <button class="btn btn-primary" onclick="resetFilters()">แสดงรายการทั้งหมด</button>
+                    <button type="button" class="btn btn-primary" onclick="resetFilters()">แสดงรายการทั้งหมด</button>
                 </div>
             `;
-            document.getElementById('pagination-container').innerHTML = '';
+            if (paginationEl) paginationEl.innerHTML = '';
             return;
         }
 
-        const heroEl = document.getElementById('hero-banner');
-        if (heroEl && !heroEl.dataset.loaded && data.movies.length > 0) {
-            renderHero(data.movies[0]);
+        const heroEl = $id('hero-banner');
+        if (heroEl && !heroEl.dataset.loaded && currentMoviesCache.length > 0) {
+            renderHero(currentMoviesCache[0]);
             heroEl.dataset.loaded = 'true';
         }
 
-        grid.innerHTML = data.movies.map(m => renderMovieCard(m)).join('');
+        grid.innerHTML = currentMoviesCache.map((m) => renderMovieCard(m)).join('');
         renderPagination(data.page, data.total_pages, data.total);
     } catch (e) {
         if (e && e.name === 'AbortError') return;
-        loadingState.style.display = 'none';
+        if (loadingState) loadingState.style.display = 'none';
         grid.innerHTML = `<div style="grid-column: 1 / -1; color: var(--accent); text-align: center; padding: 40px;">ไม่สามารถดึงรายการได้: ${escapeHtml(e.message)}</div>`;
     }
 }
 
 function renderMovieCard(m) {
+    const safeIdUrl = encodeURIComponent(m.id);
+    const safeIdJs = escapeJs(m.id);
     const codeTag = m.code ? `<span class="tag tag-code">${escapeHtml(m.code)}</span>` : '';
-    const subTag = m.has_sub_thai ? `<span class="tag tag-sub">SUB TH</span>` : '';
-    const uncenTag = m.is_uncensored ? `<span class="tag tag-uncen">UNCEN</span>` : '';
+    const subTag = m.has_sub_thai ? '<span class="tag tag-sub">SUB TH</span>' : '';
+    const uncenTag = m.is_uncensored ? '<span class="tag tag-uncen">UNCEN</span>' : '';
     const qualShort = (m.quality || '').replace(' Ultra HD', '').replace(' FHD', '').replace(' HD', '');
-    const qualTag = `<span class="tag tag-quality">${escapeHtml(qualShort)}</span>`;
+    const qualTag = qualShort ? `<span class="tag tag-quality">${escapeHtml(qualShort)}</span>` : '';
     const isFav = m.is_favorite ? 'active' : '';
     const favFill = m.is_favorite ? 'currentColor' : 'none';
     const isSaved = m.is_saved ? 'active' : '';
     const saveFill = m.is_saved ? '#f59e0b' : 'none';
     const saveColor = m.is_saved ? 'color:#f59e0b;' : '';
-    const progressBar = (m.watch_percent && m.watch_percent > 1)
-        ? `<div class="watch-progress-bar"><div class="watch-progress-fill" style="width:${Math.min(100, m.watch_percent)}%"></div></div>`
+    const progressPct = Math.min(100, Math.max(0, Number(m.watch_percent) || 0));
+    const progressBar = progressPct > 1
+        ? `<div class="watch-progress-bar"><div class="watch-progress-fill" style="width:${progressPct}%"></div></div>`
         : '';
 
-    const shortDate = m.file_date ? m.file_date.slice(0, 10) : '';
+    const shortDate = m.file_date ? String(m.file_date).slice(0, 10) : '';
     const nowSec = Date.now() / 1000;
-    const isNew = (m.file_mtime && (nowSec - m.file_mtime <= 14 * 86400)) || shortDate.startsWith('2026-11');
-    const newBadge = isNew ? `<span class="tag" style="background:rgba(16,185,129,0.9); color:#fff;">NEW</span>` : '';
-    const versionBadge = (m.version_count && m.version_count > 1) 
-        ? `<span class="tag tag-versions" title="เรื่องนี้มี ${m.version_count} ไฟล์/เวอร์ชันให้เลือก"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="vertical-align:-1px;"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect></svg>${m.version_count} ไฟล์</span>`
+    const isNew = Boolean(m.file_mtime && (nowSec - m.file_mtime <= 14 * 86400));
+    const newBadge = isNew ? '<span class="tag" style="background:rgba(16,185,129,0.9); color:#fff;">NEW</span>' : '';
+    const versionCount = Number(m.version_count) || 0;
+    const versionBadge = versionCount > 1
+        ? `<span class="tag tag-versions" title="เรื่องนี้มี ${versionCount} ไฟล์/เวอร์ชันให้เลือก"><svg width="9" height="9" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="vertical-align:-1px;"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect></svg>${versionCount} ไฟล์</span>`
         : '';
+    const extLabel = escapeHtml((m.extension || '').replace('.', '').toUpperCase());
 
     return `
         <article class="movie-card">
-            <a href="/player/${m.id}" class="card-media">
-                <img class="card-poster" src="/poster/${m.id}" loading="lazy" decoding="async" alt="${escapeHtml(m.title)}">
+            <a href="/player/${safeIdUrl}" class="card-media">
+                <img class="card-poster" src="/poster/${safeIdUrl}" loading="lazy" decoding="async" alt="${escapeHtml(m.title)}">
                 <div class="card-badges-top">
                     <div class="badge-row">
                         ${newBadge}
@@ -547,21 +609,21 @@ function renderMovieCard(m) {
                     <a href="javascript:void(0)" class="card-actress-link" onclick="filterByActress('${escapeJs(m.actress)}')">${escapeHtml(m.actress)}</a>
                     <span>${escapeHtml(m.collection)}</span>
                 </div>
-                <a href="/player/${m.id}" class="card-title-link" title="${escapeHtml(m.title)}">${escapeHtml(m.title)}</a>
+                <a href="/player/${safeIdUrl}" class="card-title-link" title="${escapeHtml(m.title)}">${escapeHtml(m.title)}</a>
 
                 <div class="card-footer">
-                    <span title="วันที่ไฟล์บน NAS: ${escapeHtml(m.file_date || '-')}">${m.size_fmt} • ${(m.extension || '').replace('.', '').toUpperCase()}${shortDate ? ` • ${shortDate}` : ''}</span>
+                    <span title="วันที่ไฟล์บน NAS: ${escapeHtml(m.file_date || '-')}">${escapeHtml(m.size_fmt || '')} • ${extLabel}${shortDate ? ` • ${escapeHtml(shortDate)}` : ''}</span>
                     <div style="display:flex; align-items:center; gap:6px;">
-                        ${(currentFilter.history === '1') ? `
-                        <button class="icon-btn" title="ลบออกจากประวัติการดู" onclick="deleteHistoryItem('${m.id}', event)" style="color:var(--text-muted);">
+                        ${currentFilter.history === '1' ? `
+                        <button type="button" class="icon-btn" title="ลบออกจากประวัติการดู" onclick="deleteHistoryItem('${safeIdJs}', event)" style="color:var(--text-muted);">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
                         </button>` : ''}
-                        <button class="icon-btn ${isSaved}" title="บันทึกไว้ดูทีหลัง (Save like IG)" onclick="toggleSaveClip(event, '${m.id}', this)" style="${saveColor}">
+                        <button type="button" class="icon-btn ${isSaved}" title="บันทึกไว้ดูทีหลัง (Save like IG)" onclick="toggleSaveClip(event, '${safeIdJs}', this)" style="${saveColor}">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="${saveFill}" stroke="currentColor" stroke-width="2">
                                 <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>
                             </svg>
                         </button>
-                        <button class="icon-btn ${isFav}" title="รายการโปรด" onclick="toggleFavorite(event, '${m.id}', this)">
+                        <button type="button" class="icon-btn ${isFav}" title="รายการโปรด" onclick="toggleFavorite(event, '${safeIdJs}', this)">
                             <svg width="15" height="15" viewBox="0 0 24 24" fill="${favFill}" stroke="currentColor" stroke-width="2">
                                 <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
                             </svg>
@@ -574,15 +636,20 @@ function renderMovieCard(m) {
 }
 
 function renderHero(movie) {
-    const hero = document.getElementById('hero-banner');
+    const hero = $id('hero-banner');
     if (!hero || !movie) return;
-    hero.style.backgroundImage = `url('/poster/${movie.id}')`;
-    document.getElementById('hero-badge-code').innerText = movie.code || 'FEATURED';
-    document.getElementById('hero-badge-actress').innerText = movie.actress;
-    document.getElementById('hero-badge-quality').innerText = movie.quality;
-    document.getElementById('hero-title').innerText = movie.title;
-    document.getElementById('hero-desc').innerText = `นักแสดง: ${movie.actress} • หมวดหมู่: ${movie.collection} • ขนาดไฟล์ ${movie.size_fmt} (${(movie.extension || '').toUpperCase()})`;
-    document.getElementById('hero-play-btn').href = `/player/${movie.id}`;
+    const safeId = encodeURIComponent(movie.id);
+    hero.style.backgroundImage = `url('/poster/${safeId}')`;
+    setText('hero-badge-code', movie.code || 'FEATURED');
+    setText('hero-badge-actress', movie.actress || '');
+    setText('hero-badge-quality', movie.quality || '');
+    setText('hero-title', movie.title || '');
+    setText(
+        'hero-desc',
+        `นักแสดง: ${movie.actress || '-'} • หมวดหมู่: ${movie.collection || '-'} • ขนาดไฟล์ ${movie.size_fmt || '-'} (${(movie.extension || '').toUpperCase()})`
+    );
+    const playBtn = $id('hero-play-btn');
+    if (playBtn) playBtn.href = `/player/${safeId}`;
 }
 
 function pickRandomHero() {
@@ -593,69 +660,81 @@ function pickRandomHero() {
 }
 
 function renderPagination(currentPage, totalPages, totalItems) {
-    const container = document.getElementById('pagination-container');
+    const container = $id('pagination-container');
+    if (!container) return;
+
+    const total = Number(totalItems) || 0;
     if (totalPages <= 1) {
-        container.innerHTML = `<div style="color:var(--text-muted); font-size:12.5px;">แสดงทั้งหมด ${totalItems.toLocaleString()} รายการ</div><div></div>`;
+        container.innerHTML = `<div style="color:var(--text-muted); font-size:12.5px;">แสดงทั้งหมด ${total.toLocaleString()} รายการ</div><div></div>`;
         return;
     }
 
     let pagesHtml = `
-        <button class="page-btn" ${currentPage === 1 ? 'disabled' : ''} onclick="goToPage(${currentPage - 1})">ก่อนหน้า</button>
+        <button type="button" class="page-btn" ${currentPage <= 1 ? 'disabled' : ''} onclick="goToPage(${currentPage - 1})">ก่อนหน้า</button>
     `;
 
-    let startPage = Math.max(1, currentPage - 2);
-    let endPage = Math.min(totalPages, currentPage + 2);
+    const startPage = Math.max(1, currentPage - 2);
+    const endPage = Math.min(totalPages, currentPage + 2);
 
     if (startPage > 1) {
-        pagesHtml += `<button class="page-btn" onclick="goToPage(1)">1</button>`;
-        if (startPage > 2) pagesHtml += `<span style="color:var(--text-muted); padding:0 4px;">...</span>`;
+        pagesHtml += '<button type="button" class="page-btn" onclick="goToPage(1)">1</button>';
+        if (startPage > 2) pagesHtml += '<span style="color:var(--text-muted); padding:0 4px;">...</span>';
     }
 
     for (let p = startPage; p <= endPage; p++) {
-        pagesHtml += `<button class="page-btn ${p === currentPage ? 'active' : ''}" onclick="goToPage(${p})">${p}</button>`;
+        pagesHtml += `<button type="button" class="page-btn ${p === currentPage ? 'active' : ''}" onclick="goToPage(${p})">${p}</button>`;
     }
 
     if (endPage < totalPages) {
-        if (endPage < totalPages - 1) pagesHtml += `<span style="color:var(--text-muted); padding:0 4px;">...</span>`;
-        pagesHtml += `<button class="page-btn" onclick="goToPage(${totalPages})">${totalPages}</button>`;
+        if (endPage < totalPages - 1) pagesHtml += '<span style="color:var(--text-muted); padding:0 4px;">...</span>';
+        pagesHtml += `<button type="button" class="page-btn" onclick="goToPage(${totalPages})">${totalPages}</button>`;
     }
 
     pagesHtml += `
-        <button class="page-btn" ${currentPage === totalPages ? 'disabled' : ''} onclick="goToPage(${currentPage + 1})">ถัดไป</button>
+        <button type="button" class="page-btn" ${currentPage >= totalPages ? 'disabled' : ''} onclick="goToPage(${currentPage + 1})">ถัดไป</button>
     `;
 
     container.innerHTML = `
-        <div style="color:var(--text-muted); font-size:12.5px;">หน้า ${currentPage} จาก ${totalPages} (ทั้งหมด ${totalItems.toLocaleString()} เรื่อง)</div>
+        <div style="color:var(--text-muted); font-size:12.5px;">หน้า ${currentPage} จาก ${totalPages} (ทั้งหมด ${total.toLocaleString()} เรื่อง)</div>
         <div class="page-numbers">${pagesHtml}</div>
     `;
 }
 
 function goToPage(page) {
-    currentFilter.page = page;
+    currentFilter.page = Math.max(1, Number(page) || 1);
     loadMovies();
-    const el = document.getElementById('movies-section');
+    const el = $id('movies-section');
     if (el) el.scrollIntoView({ behavior: 'smooth' });
 }
 
 async function toggleFavorite(e, movieId, btn) {
-    e.preventDefault();
-    e.stopPropagation();
+    if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+    }
+    if (!btn || btn.dataset.busy === '1') return;
+    btn.dataset.busy = '1';
     try {
         const res = await fetch('/api/favorite', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ movie_id: movieId })
         });
+        if (!res.ok) return;
         const data = await res.json();
         const svg = btn.querySelector('svg');
         if (data.is_favorite) {
             btn.classList.add('active');
-            svg.setAttribute('fill', 'currentColor');
+            if (svg) svg.setAttribute('fill', 'currentColor');
         } else {
             btn.classList.remove('active');
-            svg.setAttribute('fill', 'none');
+            if (svg) svg.setAttribute('fill', 'none');
+            if (currentFilter.favorites === '1') loadMovies();
         }
-    } catch (err) {}
+    } catch (err) {
+    } finally {
+        delete btn.dataset.busy;
+    }
 }
 
 async function toggleSaveClip(e, movieId, btn) {
@@ -663,12 +742,15 @@ async function toggleSaveClip(e, movieId, btn) {
         e.preventDefault();
         e.stopPropagation();
     }
+    if (!btn || btn.dataset.busy === '1') return;
+    btn.dataset.busy = '1';
     try {
         const res = await fetch('/api/save', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ movie_id: movieId })
         });
+        if (!res.ok) return;
         const data = await res.json();
         const svg = btn.querySelector('svg');
         if (data.is_saved) {
@@ -683,26 +765,29 @@ async function toggleSaveClip(e, movieId, btn) {
             showToast('ลบออกจากรายการไว้ดูทีหลังแล้ว');
         }
 
-        // Update counts
-        const statSaved = document.getElementById('stat-saved');
-        const badgeSaved = document.getElementById('filter-saved-count');
-        if (statSaved && data.total_saved !== undefined) statSaved.innerText = data.total_saved;
-        if (badgeSaved && data.total_saved !== undefined) {
-            badgeSaved.innerText = data.total_saved;
-            badgeSaved.style.display = data.total_saved > 0 ? 'inline-block' : 'none';
+        if (data.total_saved !== undefined) {
+            setText('stat-saved', Number(data.total_saved).toLocaleString());
+            const badgeSaved = $id('filter-saved-count');
+            if (badgeSaved) {
+                badgeSaved.innerText = data.total_saved;
+                badgeSaved.style.display = data.total_saved > 0 ? 'inline-block' : 'none';
+            }
         }
 
-        // If currently filtering on saved tab and removed, refresh list
         if (!data.is_saved && currentFilter.saved === '1') {
             loadMovies();
         }
-    } catch (err) {}
+    } catch (err) {
+    } finally {
+        delete btn.dataset.busy;
+    }
 }
 
 async function triggerRescan() {
-    const btn = document.getElementById('btn-rescan');
+    const btn = $id('btn-rescan');
+    if (!btn) return;
     btn.disabled = true;
-    btn.innerHTML = `<span class="spinner"></span> <span>กำลังสแกน...</span>`;
+    btn.innerHTML = '<span class="spinner"></span> <span>กำลังสแกน...</span>';
     try {
         const res = await fetch('/api/scan', { method: 'POST' });
         if (!res.ok) {
@@ -711,46 +796,43 @@ async function triggerRescan() {
         }
         showToast('เริ่มสแกนคลังภาพยนตร์จาก Synology NAS แล้ว');
     } catch (e) {
-        showToast(e.message || 'ไม่สามารถเริ่มสแกนได้', 'error');
+        showToast(e.message || 'ไม่สามารถเริ่มสแกนได้', true);
         btn.disabled = false;
-        btn.innerHTML = `<span>สแกน</span>`;
+        btn.innerHTML = RESCAN_BTN_IDLE_HTML;
     }
 }
 
 function setupScanStatusPoller() {
-    setInterval(async () => {
+    if (!$id('btn-rescan')) return;
+    scanPollerTimer = setInterval(async () => {
+        if (document.hidden || scanPollInFlight) return;
+        const btn = $id('btn-rescan');
+        if (!btn) return;
+        scanPollInFlight = true;
         try {
             const res = await fetch('/api/scan-status');
+            if (!res.ok) return;
             const data = await res.json();
-            const btn = document.getElementById('btn-rescan');
-            if (!btn) return;
             if (data.is_scanning) {
                 btn.disabled = true;
-                btn.innerHTML = `<span class="spinner"></span> <span>${data.progress_percent}%</span>`;
+                btn.innerHTML = `<span class="spinner"></span> <span>${Number(data.progress_percent) || 0}%</span>`;
             } else if (btn.disabled) {
                 btn.disabled = false;
-                btn.innerHTML = `
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/>
-                    </svg>
-                    <span>สแกน</span>
-                `;
-                showToast(`สแกนเสร็จสมบูรณ์ (${data.total_found} เรื่อง)`);
+                btn.innerHTML = RESCAN_BTN_IDLE_HTML;
+                showToast(`สแกนเสร็จสมบูรณ์ (${Number(data.total_found) || 0} เรื่อง)`);
                 loadStats();
                 loadActresses();
                 loadFolderExplorer(currentFilter.folder_path);
                 loadMovies();
             }
-        } catch (e) {}
+        } catch (e) {
+        } finally {
+            scanPollInFlight = false;
+        }
     }, 2500);
 }
 
-function applyTabFilter(filterType) {
-    if (filterType === 'playlists') {
-        openPlaylistsModal();
-        return;
-    }
-
+function applyFilterFlags(filterType) {
     currentFilter.sub_thai = '';
     currentFilter.uncensored = '';
     currentFilter.quality = '';
@@ -760,12 +842,11 @@ function applyTabFilter(filterType) {
     currentFilter.playlist = '';
     currentFilter.page = 1;
 
-    const clearHistBtn = document.getElementById('btn-clear-history');
+    const clearHistBtn = $id('btn-clear-history');
     if (clearHistBtn) {
-        clearHistBtn.style.display = (filterType === 'history') ? 'inline-flex' : 'none';
+        clearHistBtn.style.display = filterType === 'history' ? 'inline-flex' : 'none';
     }
-
-    const playlistBadge = document.getElementById('active-playlist-badge');
+    const playlistBadge = $id('active-playlist-badge');
     if (playlistBadge) playlistBadge.style.display = 'none';
 
     if (filterType === 'sub_thai') currentFilter.sub_thai = '1';
@@ -776,123 +857,113 @@ function applyTabFilter(filterType) {
     else if (filterType === 'favorites') currentFilter.favorites = '1';
     else if (filterType === 'saved') currentFilter.saved = '1';
     else if (filterType === 'history') currentFilter.history = '1';
+}
 
+function applyTabFilter(filterType) {
+    if (filterType === 'playlists') {
+        openPlaylistsModal();
+        return;
+    }
+    applyFilterFlags(filterType);
     loadMovies();
 }
 
 function quickMobileNav(filterType, btn) {
-    document.querySelectorAll('.mob-nav-item').forEach(b => b.classList.remove('active'));
-    btn.classList.add('active');
-    document.querySelectorAll('.filter-btn').forEach(t => {
+    document.querySelectorAll('.mob-nav-item').forEach((b) => b.classList.remove('active'));
+    if (btn) btn.classList.add('active');
+    document.querySelectorAll('.filter-btn').forEach((t) => {
         t.classList.toggle('active', t.dataset.filter === filterType);
     });
     applyTabFilter(filterType);
 }
 
 function setupEventListeners() {
-    const searchInput = document.getElementById('search-input');
-    const clearBtn = document.getElementById('search-clear');
+    const searchInput = $id('search-input');
+    const clearBtn = $id('search-clear');
 
-    searchInput.addEventListener('input', (e) => {
-        const val = e.target.value.trim();
-        clearBtn.style.display = val ? 'block' : 'none';
-        clearTimeout(searchTimeout);
-        searchTimeout = setTimeout(() => {
-            currentFilter.search = val;
+    if (searchInput) {
+        searchInput.addEventListener('input', (e) => {
+            const val = e.target.value.trim();
+            if (clearBtn) clearBtn.style.display = val ? 'block' : 'none';
+            clearTimeout(searchTimeout);
+            searchTimeout = setTimeout(() => {
+                currentFilter.search = val;
+                currentFilter.page = 1;
+                loadMovies();
+            }, 300);
+        });
+    }
+
+    if (clearBtn && searchInput) {
+        clearBtn.addEventListener('click', () => {
+            searchInput.value = '';
+            clearBtn.style.display = 'none';
+            currentFilter.search = '';
             currentFilter.page = 1;
             loadMovies();
-        }, 300);
-    });
+        });
+    }
 
-    clearBtn.addEventListener('click', () => {
-        searchInput.value = '';
-        clearBtn.style.display = 'none';
-        currentFilter.search = '';
-        currentFilter.page = 1;
-        loadMovies();
-    });
-
-    document.querySelectorAll('.filter-btn').forEach(tab => {
+    document.querySelectorAll('.filter-btn').forEach((tab) => {
         tab.addEventListener('click', () => {
-            document.querySelectorAll('.filter-btn').forEach(t => t.classList.remove('active'));
-            tab.classList.add('active');
+            if (tab.dataset.filter !== 'playlists') {
+                document.querySelectorAll('.filter-btn').forEach((t) => t.classList.remove('active'));
+                tab.classList.add('active');
+            }
             applyTabFilter(tab.dataset.filter);
         });
     });
 
-    const collSelect = document.getElementById('collection-select');
-    if (collSelect) {
-        collSelect.addEventListener('change', (e) => {
-            currentFilter.collection = e.target.value;
+    const bindSelect = (id, key, transform = (v) => v) => {
+        const el = $id(id);
+        if (!el) return;
+        el.addEventListener('change', (e) => {
+            currentFilter[key] = transform(e.target.value);
             currentFilter.page = 1;
             loadMovies();
         });
-    }
+    };
 
-    const studioSelect = document.getElementById('studio-select');
-    if (studioSelect) {
-        studioSelect.addEventListener('change', (e) => {
-            currentFilter.studio = e.target.value;
-            currentFilter.page = 1;
-            loadMovies();
-        });
-    }
+    bindSelect('collection-select', 'collection');
+    bindSelect('studio-select', 'studio');
+    bindSelect('rating-select', 'min_rating', (v) => parseInt(v || '0', 10) || 0);
+    bindSelect('sort-select', 'sort');
 
-    const ratingSelect = document.getElementById('rating-select');
-    if (ratingSelect) {
-        ratingSelect.addEventListener('change', (e) => {
-            currentFilter.min_rating = parseInt(e.target.value || '0', 10) || 0;
-            currentFilter.page = 1;
-            loadMovies();
-        });
-    }
-
-    const sortSelect = document.getElementById('sort-select');
-    if (sortSelect) {
-        sortSelect.addEventListener('change', (e) => {
-            currentFilter.sort = e.target.value;
-            currentFilter.page = 1;
-            loadMovies();
-        });
-    }
+    // Escape key closes any open modal smoothly
+    window.addEventListener('keydown', (e) => {
+        if (e.key !== 'Escape') return;
+        closeLoginModal();
+        closeActressHubModal();
+        closePlaylistsModal();
+    });
 }
 
 function resetFilters() {
-    currentFilter = {
-        search: '',
-        actress: '',
-        collection: '',
-        studio: '',
-        min_rating: 0,
-        folder_path: '',
-        quality: '',
-        sub_thai: '',
-        uncensored: '',
-        favorites: '',
-        saved: '',
-        history: '',
-        playlist: '',
-        sort: 'newest',
-        page: 1,
-        per_page: 25
+    currentFilter = createDefaultFilter();
+    const searchInput = $id('search-input');
+    if (searchInput) searchInput.value = '';
+    const clearBtn = $id('search-clear');
+    if (clearBtn) clearBtn.style.display = 'none';
+
+    const resetVal = (id, val) => {
+        const el = $id(id);
+        if (el) el.value = val;
     };
-    document.getElementById('search-input').value = '';
-    document.getElementById('search-clear').style.display = 'none';
-    const collSelect = document.getElementById('collection-select');
-    if (collSelect) collSelect.value = '';
-    const studioSelect = document.getElementById('studio-select');
-    if (studioSelect) studioSelect.value = '';
-    const ratingSelect = document.getElementById('rating-select');
-    if (ratingSelect) ratingSelect.value = '0';
-    const sortSelect = document.getElementById('sort-select');
-    if (sortSelect) sortSelect.value = 'newest';
-    const playlistBadge = document.getElementById('active-playlist-badge');
+    resetVal('collection-select', '');
+    resetVal('studio-select', '');
+    resetVal('rating-select', '0');
+    resetVal('sort-select', 'newest');
+
+    const playlistBadge = $id('active-playlist-badge');
     if (playlistBadge) playlistBadge.style.display = 'none';
-    const clearHistBtn = document.getElementById('btn-clear-history');
+    const clearHistBtn = $id('btn-clear-history');
     if (clearHistBtn) clearHistBtn.style.display = 'none';
+
     updateActiveActressBadge('');
-    document.querySelectorAll('.filter-btn').forEach(t => t.classList.remove('active'));
-    document.querySelector('.filter-btn[data-filter="all"]').classList.add('active');
+    document.querySelectorAll('.filter-btn').forEach((t) => t.classList.remove('active'));
+    const allTab = document.querySelector('.filter-btn[data-filter="all"]');
+    if (allTab) allTab.classList.add('active');
+
     loadActresses();
     toggleFolderGridVisibility(false);
     loadFolderExplorer('');
@@ -900,7 +971,7 @@ function resetFilters() {
 }
 
 function showToast(msg, isError = false) {
-    let toast = document.getElementById('toast-notification');
+    let toast = $id('toast-notification');
     if (!toast) {
         toast = document.createElement('div');
         toast.id = 'toast-notification';
@@ -908,53 +979,56 @@ function showToast(msg, isError = false) {
             position: fixed;
             bottom: 24px;
             right: 24px;
-            z-index: 999;
-            padding: 10px 16px;
-            border-radius: 8px;
-            background: #171a24;
-            color: #f1f5f9;
-            border: 1px solid #2e3446;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+            z-index: 1200;
+            padding: 11px 16px;
+            border-radius: 14px;
+            background: rgba(24, 26, 36, 0.88);
+            backdrop-filter: saturate(180%) blur(20px);
+            -webkit-backdrop-filter: saturate(180%) blur(20px);
+            color: #f8fafc;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
             font-size: 13px;
             font-weight: 500;
+            max-width: min(360px, calc(100vw - 32px));
+            opacity: 0;
+            transform: translateY(10px);
+            transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+            pointer-events: none;
         `;
         document.body.appendChild(toast);
     }
-    toast.style.bottom = window.innerWidth <= 768 ? '70px' : '24px';
-    toast.style.borderLeft = isError ? '3px solid #e11d48' : '3px solid #10b981';
+    toast.style.bottom = window.innerWidth <= 768 ? '78px' : '24px';
+    toast.style.borderLeft = isError ? '3px solid #f43f5e' : '3px solid #10b981';
     toast.innerText = msg;
     toast.style.display = 'block';
+    requestAnimationFrame(() => {
+        toast.style.opacity = '1';
+        toast.style.transform = 'translateY(0)';
+    });
+
     clearTimeout(toast.hideTimer);
-    toast.hideTimer = setTimeout(() => { toast.style.display = 'none'; }, 3500);
-}
-
-function escapeHtml(str) {
-    if (!str) return '';
-    return String(str).replace(/[&<>'"]/g, 
-        tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
-    );
-}
-
-function escapeJs(str) {
-    if (!str) return '';
-    return String(str)
-        .replace(/\\/g, '\\\\')
-        .replace(/'/g, "\\'")
-        .replace(/"/g, '&quot;')
-        .replace(/\r/g, '\\r')
-        .replace(/\n/g, '\\n');
+    clearTimeout(toast.cleanupTimer);
+    toast.hideTimer = setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transform = 'translateY(8px)';
+        toast.cleanupTimer = setTimeout(() => {
+            toast.style.display = 'none';
+        }, 260);
+    }, 3400);
 }
 
 // ==================== CONTINUE WATCHING ====================
 
 async function loadContinueWatching() {
-    const sec = document.getElementById('continue-watching-section');
-    const container = document.getElementById('continue-watching-container');
-    const badge = document.getElementById('continue-count-badge');
+    const sec = $id('continue-watching-section');
+    const container = $id('continue-watching-container');
+    const badge = $id('continue-count-badge');
     if (!sec || !container) return;
 
     try {
         const res = await fetch('/api/continue-watching');
+        if (!res.ok) return;
         const data = await res.json();
         const list = data.continue_watching || [];
 
@@ -966,49 +1040,57 @@ async function loadContinueWatching() {
         sec.style.display = 'block';
         if (badge) badge.innerText = list.length;
 
-        container.innerHTML = list.map(item => `
-            <div class="continue-card" id="cont-card-${item.id}">
-                <button class="continue-dismiss-btn" onclick="dismissContinueWatching(event, '${item.id}')" title="ลบออกจากประวัติกำลังดู">✕</button>
-                <a href="/player/${item.id}" class="continue-media">
-                    <img class="continue-poster" src="/poster/${item.id}" loading="lazy" decoding="async" alt="${escapeHtml(item.title)}">
-                    <div class="continue-overlay">
-                        <div class="continue-play-circle">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+        container.innerHTML = list.map((item) => {
+            const safeIdUrl = encodeURIComponent(item.id);
+            const safeIdJs = escapeJs(item.id);
+            const safeIdAttr = escapeHtml(item.id);
+            const pct = Math.min(100, Math.max(0, Number(item.percent) || 0));
+            return `
+                <div class="continue-card" id="cont-card-${safeIdAttr}">
+                    <button type="button" class="continue-dismiss-btn" onclick="dismissContinueWatching(event, '${safeIdJs}')" title="ลบออกจากประวัติกำลังดู">✕</button>
+                    <a href="/player/${safeIdUrl}" class="continue-media">
+                        <img class="continue-poster" src="/poster/${safeIdUrl}" loading="lazy" decoding="async" alt="${escapeHtml(item.title)}">
+                        <div class="continue-overlay">
+                            <div class="continue-play-circle">
+                                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 3 20 12 6 21 6 3"></polygon></svg>
+                            </div>
+                        </div>
+                        <span class="continue-badge-rem">${escapeHtml(item.remaining_fmt)}</span>
+                        <div class="watch-progress-bar"><div class="watch-progress-fill" style="width:${pct}%"></div></div>
+                    </a>
+                    <div class="continue-body">
+                        <a href="/player/${safeIdUrl}" class="continue-title" title="${escapeHtml(item.title)}">
+                            ${item.code ? `<span style="color:var(--accent); font-family:'JetBrains Mono',monospace;">${escapeHtml(item.code)}</span> ` : ''}
+                            <span>${escapeHtml(item.title)}</span>
+                        </a>
+                        <div class="continue-meta">
+                            <span>${escapeHtml(item.actress)}</span>
+                            <span>ดูถึง ${escapeHtml(item.current_fmt)} (${Math.round(pct)}%)</span>
                         </div>
                     </div>
-                    <span class="continue-badge-rem">${escapeHtml(item.remaining_fmt)}</span>
-                    <div class="watch-progress-bar"><div class="watch-progress-fill" style="width:${Math.min(100, item.percent)}%"></div></div>
-                </a>
-                <div class="continue-body">
-                    <a href="/player/${item.id}" class="continue-title" title="${escapeHtml(item.title)}">
-                        ${item.code ? `<span style="color:var(--accent); font-family:'JetBrains Mono',monospace;">${escapeHtml(item.code)}</span> ` : ''}
-                        <span>${escapeHtml(item.title)}</span>
-                    </a>
-                    <div class="continue-meta">
-                        <span>${escapeHtml(item.actress)}</span>
-                        <span>ดูถึง ${item.current_fmt} (${Math.round(item.percent)}%)</span>
-                    </div>
                 </div>
-            </div>
-        `).join('');
+            `;
+        }).join('');
     } catch (e) {
         console.warn('Failed to load continue watching:', e);
     }
 }
 
 async function dismissContinueWatching(e, movieId) {
-    if (e) e.stopPropagation();
+    if (e) {
+        e.preventDefault();
+        e.stopPropagation();
+    }
     try {
-        await fetch(`/api/continue-watching/${movieId}`, { method: 'DELETE' });
-        const card = document.getElementById(`cont-card-${movieId}`);
-        if (card) {
-            card.remove();
-        }
+        const res = await fetch(`/api/continue-watching/${encodeURIComponent(movieId)}`, { method: 'DELETE' });
+        if (!res.ok) return;
+        const card = $id(`cont-card-${movieId}`);
+        if (card) card.remove();
         const remaining = document.querySelectorAll('.continue-card').length;
-        const badge = document.getElementById('continue-count-badge');
+        const badge = $id('continue-count-badge');
         if (badge) badge.innerText = remaining;
         if (remaining === 0) {
-            const sec = document.getElementById('continue-watching-section');
+            const sec = $id('continue-watching-section');
             if (sec) sec.style.display = 'none';
         }
     } catch (err) {}
@@ -1018,33 +1100,37 @@ async function dismissContinueWatching(e, movieId) {
 
 function openLoginModal(e) {
     if (e) e.preventDefault();
-    const modal = document.getElementById('login-modal');
+    const modal = $id('login-modal');
     if (modal) {
         modal.classList.add('is-active');
-        const userInp = document.getElementById('modal-username');
+        const userInp = $id('modal-username');
         if (userInp) setTimeout(() => userInp.focus(), 150);
     }
 }
 
 function closeLoginModal() {
-    const modal = document.getElementById('login-modal');
+    const modal = $id('login-modal');
     if (modal) modal.classList.remove('is-active');
 }
 
 function closeLoginModalOnBackdrop(e) {
-    if (e.target.id === 'login-modal') {
+    if (e && e.target && e.target.id === 'login-modal') {
         closeLoginModal();
     }
 }
 
 async function submitModalLogin(e) {
     e.preventDefault();
-    const user = document.getElementById('modal-username').value.trim();
-    const pass = document.getElementById('modal-password').value;
-    const alertBox = document.getElementById('modal-login-alert');
-    const btn = document.getElementById('modal-login-btn');
+    const userEl = $id('modal-username');
+    const passEl = $id('modal-password');
+    const alertBox = $id('modal-login-alert');
+    const btn = $id('modal-login-btn');
+    if (!userEl || !passEl || !btn) return;
 
-    alertBox.style.display = 'none';
+    const user = userEl.value.trim();
+    const pass = passEl.value;
+
+    if (alertBox) alertBox.style.display = 'none';
     btn.disabled = true;
     btn.innerHTML = '<span>กำลังตรวจสอบ...</span>';
 
@@ -1058,14 +1144,18 @@ async function submitModalLogin(e) {
         if (data.success) {
             window.location.reload();
         } else {
-            alertBox.innerText = data.error || 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง';
-            alertBox.style.display = 'block';
+            if (alertBox) {
+                alertBox.innerText = data.error || 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง';
+                alertBox.style.display = 'block';
+            }
             btn.disabled = false;
             btn.innerHTML = '<span>เข้าสู่ระบบ</span>';
         }
     } catch (err) {
-        alertBox.innerText = 'เกิดข้อผิดพลาดในการเชื่อมต่อ';
-        alertBox.style.display = 'block';
+        if (alertBox) {
+            alertBox.innerText = 'เกิดข้อผิดพลาดในการเชื่อมต่อ';
+            alertBox.style.display = 'block';
+        }
         btn.disabled = false;
         btn.innerHTML = '<span>เข้าสู่ระบบ</span>';
     }
@@ -1082,9 +1172,11 @@ async function confirmClearAllHistory() {
             showToast('ล้างประวัติการรับชมทั้งหมดเรียบร้อย');
             loadMovies();
             loadContinueWatching();
+        } else {
+            showToast(data.error || 'ไม่สามารถล้างประวัติได้', true);
         }
     } catch (e) {
-        showToast('เกิดข้อผิดพลาดในการล้างประวัติ');
+        showToast('เกิดข้อผิดพลาดในการล้างประวัติ', true);
     }
 }
 
@@ -1094,7 +1186,7 @@ async function deleteHistoryItem(movieId, event) {
         event.stopPropagation();
     }
     try {
-        const res = await fetch(`/api/history/${movieId}`, { method: 'DELETE' });
+        const res = await fetch(`/api/history/${encodeURIComponent(movieId)}`, { method: 'DELETE' });
         const data = await res.json();
         if (data.success) {
             showToast('ลบรายการออกจากประวัติแล้ว');
@@ -1106,10 +1198,8 @@ async function deleteHistoryItem(movieId, event) {
 
 // ==================== ACTRESS HUB MODAL ====================
 
-let actressSearchTimeout = null;
-
 function openActressHubModal() {
-    const modal = document.getElementById('actress-hub-modal');
+    const modal = $id('actress-hub-modal');
     if (modal) {
         modal.classList.add('is-active');
         loadActressHubData(1);
@@ -1117,15 +1207,15 @@ function openActressHubModal() {
 }
 
 function closeActressHubModal() {
-    const modal = document.getElementById('actress-hub-modal');
+    const modal = $id('actress-hub-modal');
     if (modal) modal.classList.remove('is-active');
 }
 
 function closeActressHubModalOnBackdrop(e) {
-    if (e.target.id === 'actress-hub-modal') closeActressHubModal();
+    if (e && e.target && e.target.id === 'actress-hub-modal') closeActressHubModal();
 }
 
-function debounceActressSearch(val) {
+function debounceActressSearch() {
     clearTimeout(actressSearchTimeout);
     actressSearchTimeout = setTimeout(() => {
         loadActressHubData(1);
@@ -1133,12 +1223,19 @@ function debounceActressSearch(val) {
 }
 
 async function loadActressHubData(page = 1) {
-    const container = document.getElementById('actress-hub-grid');
-    const pagination = document.getElementById('actress-hub-pagination');
-    const searchVal = document.getElementById('actress-search-input') ? document.getElementById('actress-search-input').value.trim() : '';
-    const sortVal = document.getElementById('actress-sort-select') ? document.getElementById('actress-sort-select').value : 'count';
+    const container = $id('actress-hub-grid');
+    const pagination = $id('actress-hub-pagination');
+    const searchEl = $id('actress-search-input');
+    const sortEl = $id('actress-sort-select');
+    const searchVal = searchEl ? searchEl.value.trim() : '';
+    const sortVal = sortEl ? sortEl.value : 'count';
 
     if (!container) return;
+
+    if (actressHubAbortController) actressHubAbortController.abort();
+    const controller = new AbortController();
+    actressHubAbortController = controller;
+
     container.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:30px;"><span class="spinner"></span></div>';
 
     try {
@@ -1148,8 +1245,10 @@ async function loadActressHubData(page = 1) {
             page: page,
             per_page: 36
         });
-        const res = await fetch(`/api/actresses?${params.toString()}`);
+        const res = await fetch(`/api/actresses?${params.toString()}`, { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (controller.signal.aborted) return;
 
         if (!data.actresses || data.actresses.length === 0) {
             container.innerHTML = '<div style="grid-column:1/-1; text-align:center; padding:40px; color:var(--text-muted);">ไม่พบรายชื่อนักแสดงที่ตรงกับคำค้นหา</div>';
@@ -1157,27 +1256,31 @@ async function loadActressHubData(page = 1) {
             return;
         }
 
-        container.innerHTML = data.actresses.map(a => `
-            <div class="actress-hub-card" onclick="filterByActress('${escapeJs(a.actress)}'); closeActressHubModal();">
-                <img class="actress-hub-avatar" src="/poster/${a.sample_movie_id}" loading="lazy" decoding="async" alt="${escapeHtml(a.actress)}">
-                <div class="actress-hub-name">${escapeHtml(a.actress)}</div>
-                ${a.jp_name ? `<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(a.jp_name)}</div>` : ''}
-                <div class="actress-hub-count">${a.movie_count} ผลงาน</div>
-            </div>
-        `).join('');
+        container.innerHTML = data.actresses.map((a) => {
+            const count = a.movie_count ?? a.count ?? 0;
+            return `
+                <div class="actress-hub-card" onclick="filterByActress('${escapeJs(a.actress)}'); closeActressHubModal();">
+                    <img class="actress-hub-avatar" src="/poster/${encodeURIComponent(a.sample_movie_id || '')}" loading="lazy" decoding="async" alt="${escapeHtml(a.actress)}">
+                    <div class="actress-hub-name">${escapeHtml(a.actress)}</div>
+                    ${a.jp_name ? `<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(a.jp_name)}</div>` : ''}
+                    <div class="actress-hub-count">${Number(count) || 0} ผลงาน</div>
+                </div>
+            `;
+        }).join('');
 
         if (pagination && data.total_pages > 1) {
             pagination.innerHTML = `
-                <div style="font-size:12px; color:var(--text-muted);">หน้า ${data.page} จาก ${data.total_pages} (${data.total} คน)</div>
+                <div style="font-size:12px; color:var(--text-muted);">หน้า ${data.page} จาก ${data.total_pages} (${Number(data.total) || 0} คน)</div>
                 <div class="page-numbers">
-                    <button class="page-btn" ${data.page <= 1 ? 'disabled' : ''} onclick="loadActressHubData(${data.page - 1})">ก่อนหน้า</button>
-                    <button class="page-btn" ${data.page >= data.total_pages ? 'disabled' : ''} onclick="loadActressHubData(${data.page + 1})">ถัดไป</button>
+                    <button type="button" class="page-btn" ${data.page <= 1 ? 'disabled' : ''} onclick="loadActressHubData(${data.page - 1})">ก่อนหน้า</button>
+                    <button type="button" class="page-btn" ${data.page >= data.total_pages ? 'disabled' : ''} onclick="loadActressHubData(${data.page + 1})">ถัดไป</button>
                 </div>
             `;
         } else if (pagination) {
-            pagination.innerHTML = `<div style="font-size:12px; color:var(--text-muted); text-align:center; width:100%;">รวมทั้งหมด ${data.total} คน</div>`;
+            pagination.innerHTML = `<div style="font-size:12px; color:var(--text-muted); text-align:center; width:100%;">รวมทั้งหมด ${Number(data.total) || 0} คน</div>`;
         }
     } catch (e) {
+        if (e && e.name === 'AbortError') return;
         container.innerHTML = `<div style="grid-column:1/-1; text-align:center; color:var(--accent);">ดึงข้อมูลไม่สำเร็จ: ${escapeHtml(e.message)}</div>`;
     }
 }
@@ -1185,7 +1288,7 @@ async function loadActressHubData(page = 1) {
 // ==================== PLAYLISTS LOGIC ====================
 
 function openPlaylistsModal() {
-    const modal = document.getElementById('playlists-modal');
+    const modal = $id('playlists-modal');
     if (modal) {
         modal.classList.add('is-active');
         loadPlaylists();
@@ -1193,22 +1296,23 @@ function openPlaylistsModal() {
 }
 
 function closePlaylistsModal() {
-    const modal = document.getElementById('playlists-modal');
+    const modal = $id('playlists-modal');
     if (modal) modal.classList.remove('is-active');
 }
 
 function closePlaylistsModalOnBackdrop(e) {
-    if (e.target.id === 'playlists-modal') closePlaylistsModal();
+    if (e && e.target && e.target.id === 'playlists-modal') closePlaylistsModal();
 }
 
 async function loadPlaylists() {
-    const container = document.getElementById('playlists-list-container');
-    const countEl = document.getElementById('playlists-total-count');
+    const container = $id('playlists-list-container');
+    const countEl = $id('playlists-total-count');
     if (!container) return;
     container.innerHTML = '<div style="text-align:center; padding:30px;"><span class="spinner"></span></div>';
 
     try {
         const res = await fetch('/api/playlists');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const playlists = data.playlists || [];
 
@@ -1219,33 +1323,37 @@ async function loadPlaylists() {
                 <div style="text-align:center; padding:36px 16px; background:var(--bg-body); border-radius:var(--radius-sm); border:1px dashed var(--border-subtle);">
                     <div style="font-size:14px; font-weight:600; margin-bottom:4px;">ยังไม่มีเพลย์ลิสต์ส่วนตัว</div>
                     <div style="font-size:12px; color:var(--text-muted); margin-bottom:14px;">สร้างเพลย์ลิสต์แรกของคุณเพื่อจัดหมวดหมู่ภาพยนตร์ที่ชอบ</div>
-                    <button class="btn btn-sm btn-primary" onclick="openCreatePlaylistPrompt()">+ สร้างเพลย์ลิสต์แรก</button>
+                    <button type="button" class="btn btn-sm btn-primary" onclick="openCreatePlaylistPrompt()">+ สร้างเพลย์ลิสต์แรก</button>
                 </div>
             `;
             return;
         }
 
-        container.innerHTML = playlists.map(p => `
-            <div class="playlist-card-item">
-                <div style="display:flex; align-items:center; gap:12px; min-width:0; flex:1; cursor:pointer;" onclick="selectPlaylistFilter('${p.id}', '${escapeJs(p.title)}')">
-                    <div style="width:44px; height:44px; border-radius:var(--radius-sm); background:var(--accent-soft); display:flex; align-items:center; justify-content:center; font-size:20px; flex-shrink:0;">
-                        📋
+        container.innerHTML = playlists.map((p) => {
+            const safePid = escapeJs(p.id);
+            const safeTitleJs = escapeJs(p.title);
+            return `
+                <div class="playlist-card-item">
+                    <div style="display:flex; align-items:center; gap:12px; min-width:0; flex:1; cursor:pointer;" onclick="selectPlaylistFilter('${safePid}', '${safeTitleJs}')">
+                        <div style="width:44px; height:44px; border-radius:var(--radius-sm); background:var(--accent-soft); display:flex; align-items:center; justify-content:center; font-size:20px; flex-shrink:0;">
+                            📋
+                        </div>
+                        <div style="min-width:0;">
+                            <div style="font-weight:600; font-size:13.5px; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(p.title)}</div>
+                            <div style="font-size:11.5px; color:var(--text-muted);">${Number(p.movie_count) || 0} เรื่อง ${p.description ? `• ${escapeHtml(p.description)}` : ''}</div>
+                        </div>
                     </div>
-                    <div style="min-width:0;">
-                        <div style="font-weight:600; font-size:13.5px; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(p.title)}</div>
-                        <div style="font-size:11.5px; color:var(--text-muted);">${p.movie_count} เรื่อง ${p.description ? `• ${escapeHtml(p.description)}` : ''}</div>
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <button type="button" class="btn btn-sm" onclick="selectPlaylistFilter('${safePid}', '${safeTitleJs}')" style="font-size:11.5px; padding:3px 8px;">ดูหนัง</button>
+                        <button type="button" class="icon-btn" onclick="deletePlaylist('${safePid}')" title="ลบเพลย์ลิสต์" style="color:var(--text-muted);">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                        </button>
                     </div>
                 </div>
-                <div style="display:flex; align-items:center; gap:6px;">
-                    <button class="btn btn-sm" onclick="selectPlaylistFilter('${p.id}', '${escapeJs(p.title)}')" style="font-size:11.5px; padding:3px 8px;">ดูหนัง</button>
-                    <button class="icon-btn" onclick="deletePlaylist('${p.id}')" title="ลบเพลย์ลิสต์" style="color:var(--text-muted);">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-                    </button>
-                </div>
-            </div>
-        `).join('');
+            `;
+        }).join('');
     } catch (e) {
-        container.innerHTML = `<div style="color:var(--accent); text-align:center;">โหลดเพลย์ลิสต์ไม่สำเร็จ</div>`;
+        container.innerHTML = '<div style="color:var(--accent); text-align:center;">โหลดเพลย์ลิสต์ไม่สำเร็จ</div>';
     }
 }
 
@@ -1261,66 +1369,61 @@ async function openCreatePlaylistPrompt() {
         });
         const data = await res.json();
         if (data.success) {
-            showToast(`สร้างเพลย์ลิสต์ "${title}" สำเร็จ`);
+            showToast(`สร้างเพลย์ลิสต์ "${title.trim()}" สำเร็จ`);
             loadPlaylists();
         } else {
-            alert(data.error || 'ไม่สามารถสร้างเพลย์ลิสต์ได้');
+            showToast(data.error || 'ไม่สามารถสร้างเพลย์ลิสต์ได้', true);
         }
     } catch (e) {
-        alert('เกิดข้อผิดพลาดในการเชื่อมต่อ');
+        showToast('เกิดข้อผิดพลาดในการเชื่อมต่อ', true);
     }
 }
 
 async function deletePlaylist(pid) {
     if (!confirm('ต้องการลบเพลย์ลิสต์นี้ใช่หรือไม่? (ไฟล์หนังใน NAS จะไม่ถูกลบ)')) return;
     try {
-        const res = await fetch(`/api/playlists/${pid}`, { method: 'DELETE' });
+        const res = await fetch(`/api/playlists/${encodeURIComponent(pid)}`, { method: 'DELETE' });
         const data = await res.json();
         if (data.success) {
             showToast('ลบเพลย์ลิสต์แล้ว');
             loadPlaylists();
-            if (currentFilter.playlist === pid) {
+            if (String(currentFilter.playlist) === String(pid)) {
                 resetPlaylistFilter();
             }
+        } else {
+            showToast(data.error || 'ลบเพลย์ลิสต์ไม่สำเร็จ', true);
         }
-    } catch (e) {}
+    } catch (e) {
+        showToast('เกิดข้อผิดพลาดในการลบเพลย์ลิสต์', true);
+    }
 }
 
 function selectPlaylistFilter(pid, title) {
     closePlaylistsModal();
-    currentFilter.sub_thai = '';
-    currentFilter.uncensored = '';
-    currentFilter.quality = '';
-    currentFilter.favorites = '';
-    currentFilter.saved = '';
-    currentFilter.history = '';
+    applyFilterFlags('playlist');
     currentFilter.playlist = pid;
-    currentFilter.page = 1;
 
-    const clearHistBtn = document.getElementById('btn-clear-history');
-    if (clearHistBtn) clearHistBtn.style.display = 'none';
-
-    document.querySelectorAll('.filter-btn').forEach(t => t.classList.remove('active'));
-    const badge = document.getElementById('active-playlist-badge');
-    const badgeText = document.getElementById('active-playlist-text');
+    document.querySelectorAll('.filter-btn').forEach((t) => t.classList.remove('active'));
+    const badge = $id('active-playlist-badge');
+    const badgeText = $id('active-playlist-text');
     if (badge && badgeText) {
         badgeText.innerText = `เพลย์ลิสต์: ${title}`;
         badge.style.display = 'inline-flex';
     }
 
     loadMovies();
-    const el = document.getElementById('movies-section');
+    const el = $id('movies-section');
     if (el) el.scrollIntoView({ behavior: 'smooth' });
 }
 
 function resetPlaylistFilter() {
     currentFilter.playlist = '';
     currentFilter.page = 1;
-    const badge = document.getElementById('active-playlist-badge');
+    const badge = $id('active-playlist-badge');
     if (badge) badge.style.display = 'none';
     const allTab = document.querySelector('.filter-btn[data-filter="all"]');
     if (allTab) {
-        document.querySelectorAll('.filter-btn').forEach(t => t.classList.remove('active'));
+        document.querySelectorAll('.filter-btn').forEach((t) => t.classList.remove('active'));
         allTab.classList.add('active');
     }
     loadMovies();
@@ -1329,22 +1432,18 @@ function resetPlaylistFilter() {
 async function pickRandomMovie() {
     try {
         const params = new URLSearchParams();
-        if (typeof currentFilter !== 'undefined') {
-            if (currentFilter.actress && currentFilter.actress !== 'All') params.set('actress', currentFilter.actress);
-            if (currentFilter.sub_thai) params.set('sub_thai', '1');
-            if (currentFilter.uncensored) params.set('uncensored', '1');
-        }
+        if (currentFilter.actress && currentFilter.actress !== 'All') params.set('actress', currentFilter.actress);
+        if (currentFilter.sub_thai) params.set('sub_thai', '1');
+        if (currentFilter.uncensored) params.set('uncensored', '1');
         const res = await fetch('/api/movies/random?' + params.toString());
         const data = await res.json();
         if (data.success && data.movie && data.movie.id) {
-            if (typeof showToast === 'function') {
-                showToast(`🎲 สุ่มได้เรื่อง ${data.movie.code || ''} กำลังเปิด...`);
-            }
-            window.location.href = `/player/${data.movie.id}`;
+            showToast(`🎲 สุ่มได้เรื่อง ${data.movie.code || ''} กำลังเปิด...`);
+            window.location.href = `/player/${encodeURIComponent(data.movie.id)}`;
         } else {
-            if (typeof showToast === 'function') showToast(data.error || 'ไม่พบภาพยนตร์', true);
+            showToast(data.error || 'ไม่พบภาพยนตร์', true);
         }
     } catch (e) {
-        if (typeof showToast === 'function') showToast('ไม่สามารถสุ่มเรื่องได้ในขณะนี้', true);
+        showToast('ไม่สามารถสุ่มเรื่องได้ในขณะนี้', true);
     }
 }

@@ -1,4 +1,3 @@
-import re
 import queue
 from datetime import datetime
 import pymysql
@@ -99,8 +98,14 @@ class MySQLCursorWrapper:
     def close(self):
         return self._cursor.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
     def __iter__(self):
-        return iter(self._cursor)
+        return (_wrap_row(r) for r in self._cursor)
 
     def __getattr__(self, name):
         return getattr(self._cursor, name)
@@ -225,10 +230,12 @@ def init_db():
     finally:
         bootstrap.close()
 
-    conn = get_db()
-    cursor = conn.cursor()
+    with get_db() as conn:
+        _init_schema(conn)
 
-    # Movies table
+
+def _init_schema(conn):
+    cursor = conn.cursor()
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS movies (
         id VARCHAR(64) PRIMARY KEY,
@@ -494,15 +501,10 @@ def init_db():
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """)
 
-    conn.commit()
-    conn.close()
-
 
 def save_movies_batch(movies_list):
     if not movies_list:
         return
-    conn = get_db()
-    cursor = conn.cursor()
 
     update_params = []
     insert_params = []
@@ -542,40 +544,39 @@ def save_movies_batch(movies_list):
             updated_at = VALUES(updated_at)
     """
 
-    chunk_size = 100
-    for i in range(0, len(insert_params), chunk_size):
-        # Update file_path first if drive letter / UNC root changed so ON DUPLICATE KEY UPDATE preserves user data
-        cursor.executemany(
-            "UPDATE movies SET file_path = %s WHERE id = %s AND file_path != %s",
-            update_params[i : i + chunk_size],
-        )
-        cursor.executemany(insert_sql, insert_params[i : i + chunk_size])
-
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        chunk_size = 100
+        for i in range(0, len(insert_params), chunk_size):
+            # Update file_path first if drive letter / UNC root changed so ON DUPLICATE KEY UPDATE preserves user data
+            cursor.executemany(
+                "UPDATE movies SET file_path = %s WHERE id = %s AND file_path != %s",
+                update_params[i : i + chunk_size],
+            )
+            cursor.executemany(insert_sql, insert_params[i : i + chunk_size])
 
 
 def get_setting(key, default=None):
     conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM settings WHERE `key` = %s", (key,))
-    row = cursor.fetchone()
-    conn.close()
-    return row['value'] if row else default
+    try:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM settings WHERE `key` = %s", (key,))
+        row = cursor.fetchone()
+        return row['value'] if row else default
+    finally:
+        conn.close()
 
 
 def set_setting(key, value):
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO settings (`key`, value, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP)
-        ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = CURRENT_TIMESTAMP
-        """,
-        (key, str(value)),
-    )
-    conn.commit()
-    conn.close()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO settings (`key`, value, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP)
+            ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = CURRENT_TIMESTAMP
+            """,
+            (key, str(value)),
+        )
 
 
 if __name__ == '__main__':

@@ -22,32 +22,40 @@
             display: flex;
             align-items: center;
             justify-content: center;
-            padding: 20px 14px;
-            background: radial-gradient(circle at 50% 30%, rgba(229, 9, 20, 0.08), transparent 70%), var(--bg-body);
+            padding: 24px 14px calc(32px + env(safe-area-inset-bottom, 0px));
+            background: radial-gradient(circle at 50% 25%, rgba(229, 9, 20, 0.12), transparent 65%), var(--bg-body);
         }
         .login-card {
             width: 100%;
-            max-width: 400px;
-            background: var(--bg-surface);
-            border: 1px solid var(--border-subtle);
-            border-radius: var(--radius-lg);
+            max-width: 410px;
+            background: rgba(20, 22, 30, 0.78);
+            backdrop-filter: saturate(180%) blur(24px);
+            -webkit-backdrop-filter: saturate(180%) blur(24px);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 22px;
             padding: 28px 24px;
-            box-shadow: 0 16px 40px rgba(0, 0, 0, 0.6);
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+        }
+        @media screen and (max-width: 768px) {
+            .login-wrap {
+                padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+            }
         }
         @media screen and (max-width: 430px) {
             .login-card {
                 padding: 22px 18px;
+                border-radius: 18px;
             }
             .login-title {
-                font-size: 17px !important;
+                font-size: 17px;
             }
             .login-sub {
-                font-size: 12px !important;
+                font-size: 12px;
             }
         }
         .login-header {
             text-align: center;
-            margin-bottom: 24px;
+            margin-bottom: 22px;
         }
         .login-brand {
             display: inline-flex;
@@ -61,83 +69,62 @@
             font-weight: 700;
             color: var(--text-primary);
             margin-bottom: 4px;
+            letter-spacing: -0.01em;
         }
         .login-sub {
             font-size: 13px;
             color: var(--text-muted);
+            line-height: 1.45;
         }
         .login-form {
             display: flex;
             flex-direction: column;
-            gap: 16px;
-        }
-        .form-group {
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-        }
-        .form-label {
-            font-size: 12.5px;
-            font-weight: 600;
-            color: var(--text-secondary);
-        }
-        .form-input {
-            width: 100%;
-            padding: 11px 14px;
-            background: var(--bg-elevated);
-            border: 1px solid var(--border-subtle);
-            border-radius: var(--radius-md);
-            color: var(--text-primary);
-            font-size: 14px;
-            transition: var(--transition);
-        }
-        .form-input:focus {
-            outline: none;
-            border-color: var(--accent);
-            box-shadow: 0 0 0 3px var(--accent-soft);
+            gap: 15px;
         }
         .login-alert {
             padding: 10px 14px;
-            border-radius: var(--radius-md);
-            background: rgba(229, 9, 20, 0.15);
-            border: 1px solid rgba(229, 9, 20, 0.3);
-            color: #ff6b6b;
+            border-radius: 12px;
+            background: rgba(229, 9, 20, 0.16);
+            border: 1px solid rgba(229, 9, 20, 0.35);
+            color: #ff7b7b;
             font-size: 13px;
+            margin-bottom: 14px;
             display: none;
         }
         .login-footer {
-            margin-top: 24px;
+            margin-top: 22px;
             text-align: center;
             font-size: 12.5px;
             color: var(--text-muted);
-            border-top: 1px solid var(--border-subtle);
+            border-top: 1px solid rgba(255, 255, 255, 0.08);
             padding-top: 16px;
         }
         .auth-tabs {
             display: grid;
             grid-template-columns: 1fr 1fr;
-            gap: 6px;
-            background: var(--bg-elevated);
+            gap: 4px;
+            background: rgba(255, 255, 255, 0.05);
             padding: 4px;
-            border-radius: var(--radius-md);
-            border: 1px solid var(--border-subtle);
+            border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.08);
             margin-bottom: 20px;
         }
         .auth-tab {
-            padding: 9px 12px;
+            padding: 10px 12px;
+            min-height: 40px;
             border: none;
             background: transparent;
             color: var(--text-secondary);
             font-size: 13px;
             font-weight: 600;
-            border-radius: calc(var(--radius-md) - 2px);
+            border-radius: 10px;
             cursor: pointer;
-            transition: var(--transition);
+            transition: all 0.25s cubic-bezier(0.22, 1, 0.36, 1);
         }
         .auth-tab.active {
             background: var(--accent);
             color: #fff;
-            box-shadow: 0 4px 12px rgba(229, 9, 20, 0.3);
+            box-shadow: 0 4px 14px rgba(229, 9, 20, 0.35);
         }
     </style>
 </head>
@@ -160,23 +147,23 @@
         </div>
     </header>
 
-    <div class="login-wrap">
+    <main class="login-wrap">
         <div class="login-card">
             <div class="login-header">
                 <a href="/" class="login-brand">
                     <div class="brand-mark">18+</div>
                     <span class="brand-text" style="font-size:16px;">JAV STUDIO</span>
                 </a>
-                <div class="login-title" id="auth-title">เข้าสู่ระบบโปรไฟล์</div>
-                <div class="login-sub" id="auth-sub">เข้าสู่ระบบเพื่อแยกประวัติการดู รายการโปรด และเพลย์ลิสต์ส่วนตัว</div>
+                <h1 class="login-title" id="auth-title">เข้าสู่ระบบโปรไฟล์</h1>
+                <p class="login-sub" id="auth-sub">เข้าสู่ระบบเพื่อแยกประวัติการดู รายการโปรด และเพลย์ลิสต์ส่วนตัว</p>
             </div>
 
-            <div class="auth-tabs">
-                <button type="button" class="auth-tab active" id="tab-login" onclick="switchAuthMode('login')">เข้าสู่ระบบ</button>
-                <button type="button" class="auth-tab" id="tab-register" onclick="switchAuthMode('register')">สมัครสมาชิก</button>
+            <div class="auth-tabs" role="tablist" aria-label="สลับโหมดเข้าสู่ระบบหรือสมัครสมาชิก">
+                <button type="button" role="tab" aria-selected="true" class="auth-tab active" id="tab-login" onclick="switchAuthMode('login')">เข้าสู่ระบบ</button>
+                <button type="button" role="tab" aria-selected="false" class="auth-tab" id="tab-register" onclick="switchAuthMode('register')">สมัครสมาชิก</button>
             </div>
 
-            <div id="login-alert" class="login-alert"></div>
+            <div id="login-alert" class="login-alert" role="alert"></div>
 
             <form class="login-form" id="login-form" onsubmit="handleLoginSubmit(event)">
                 <div class="form-group">
@@ -225,10 +212,10 @@
                 <a href="/" style="color:var(--text-secondary); text-decoration:none; white-space:nowrap;">← กลับสู่หน้าหลักคลังภาพยนตร์</a>
             </div>
         </div>
-    </div>
+    </main>
 
     <!-- Mobile Bottom Navigation (iOS Frosted Glass Dock) -->
-    <nav class="mobile-bottom-nav">
+    <nav class="mobile-bottom-nav" aria-label="เมนูนำทางมือถือ">
         <a href="/" class="mob-nav-item">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
             <span>หน้าแรก</span>
@@ -264,8 +251,12 @@
 
         function switchAuthMode(mode) {
             const isReg = mode === 'register';
-            document.getElementById('tab-login').classList.toggle('active', !isReg);
-            document.getElementById('tab-register').classList.toggle('active', isReg);
+            const tabLogin = document.getElementById('tab-login');
+            const tabReg = document.getElementById('tab-register');
+            tabLogin.classList.toggle('active', !isReg);
+            tabReg.classList.toggle('active', isReg);
+            tabLogin.setAttribute('aria-selected', String(!isReg));
+            tabReg.setAttribute('aria-selected', String(isReg));
             document.getElementById('login-form').style.display = isReg ? 'none' : 'flex';
             document.getElementById('register-form').style.display = isReg ? 'flex' : 'none';
             document.getElementById('login-alert').style.display = 'none';

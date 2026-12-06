@@ -1,9 +1,13 @@
 let video = null;
 let saveProgressInterval = null;
+let bufferMonitorInterval = null;
 let movieId = null;
 let movieExt = '';
 let hlsInstance = null;
+let hlsReconnectTimer = null;
+let subtitleInitTimer = null;
 let resumeApplied = false;
+let variantAbortController = null;
 
 // Active stream state & time offset (for HLS seek / Live Remux seek)
 let currentActiveMode = 'direct'; // 'direct' | 'hls' | 'remux'
@@ -13,6 +17,7 @@ let pendingInitialSeek = null;
 // A-B Loop state
 let loopA = null;
 let loopB = null;
+let lastLoopSeekMs = 0;
 
 // Web Audio Boost state
 let audioCtx = null;
@@ -22,6 +27,34 @@ let gainNode = null;
 const fitModes = ['contain', 'cover', 'fill'];
 const fitLabels = ['สัดส่วน: ปกติ', 'สัดส่วน: เต็มกรอบ (Crop)', 'สัดส่วน: ยืดเต็มจอ'];
 let currentFitIndex = 0;
+
+function $id(id) {
+    return document.getElementById(id);
+}
+
+function setText(id, val) {
+    const el = $id(id);
+    if (el) el.innerText = val;
+}
+
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/[&<>'"]/g,
+        (tag) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
+    );
+}
+
+function escapeJs(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '\\x3c')
+        .replace(/>/g, '\\x3e')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
+}
 
 document.addEventListener('DOMContentLoaded', () => {
     // Lock Mobile Pinch-to-Zoom & Browser Page Zoom (Native iOS / Android App Feel)
@@ -40,26 +73,41 @@ document.addEventListener('DOMContentLoaded', () => {
         navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
     }
 
-    video = document.getElementById('cinema-video');
+    video = $id('cinema-video');
     if (!video) return;
     movieId = video.dataset.movieId;
     movieExt = (video.dataset.extension || '').toLowerCase();
 
     // Restore persistent volume & playback rate
-    const savedVol = localStorage.getItem('player_volume');
-    if (savedVol !== null && !isNaN(parseFloat(savedVol))) {
-        video.volume = parseFloat(savedVol);
-    }
-    const savedMuted = localStorage.getItem('player_muted');
-    if (savedMuted !== null) {
-        video.muted = (savedMuted === 'true');
-    }
-    const savedSpeed = localStorage.getItem('player_playback_rate');
-    if (savedSpeed !== null && !isNaN(parseFloat(savedSpeed))) {
-        video.playbackRate = parseFloat(savedSpeed);
-        const speedSelect = document.getElementById('speed-select');
-        if (speedSelect) speedSelect.value = savedSpeed;
-    }
+    try {
+        const savedVol = localStorage.getItem('player_volume');
+        if (savedVol !== null && !isNaN(parseFloat(savedVol))) {
+            video.volume = Math.max(0, Math.min(1, parseFloat(savedVol)));
+        }
+        const savedMuted = localStorage.getItem('player_muted');
+        if (savedMuted !== null) {
+            video.muted = (savedMuted === 'true');
+        }
+        const savedSpeed = localStorage.getItem('player_playback_rate');
+        if (savedSpeed !== null && !isNaN(parseFloat(savedSpeed))) {
+            const rate = Math.max(0.25, Math.min(2.5, parseFloat(savedSpeed)));
+            video.playbackRate = rate;
+            const speedSelect = $id('speed-select');
+            if (speedSelect) speedSelect.value = String(rate);
+        }
+        const userPrefMode = localStorage.getItem('preferred_stream_mode');
+        const streamSelect = $id('stream-mode-select');
+        if (userPrefMode && streamSelect) {
+            streamSelect.value = userPrefMode;
+        }
+        const autoNextToggle = $id('autoplay-next-toggle');
+        if (autoNextToggle) {
+            autoNextToggle.checked = (localStorage.getItem('player_autoplay_next') === 'true');
+        }
+        if (localStorage.getItem('jav_lights_off') === '1') {
+            applyLightsOffState(true, true);
+        }
+    } catch (e) {}
 
     video.addEventListener('volumechange', () => {
         try {
@@ -73,18 +121,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) {}
     });
 
-    // Restore user preferred stream mode & auto-play next
-    const userPrefMode = localStorage.getItem('preferred_stream_mode');
-    const streamSelect = document.getElementById('stream-mode-select');
-    if (userPrefMode && streamSelect) {
-        streamSelect.value = userPrefMode;
-    }
-    const autoNextToggle = document.getElementById('autoplay-next-toggle');
-    if (autoNextToggle) {
-        autoNextToggle.checked = (localStorage.getItem('player_autoplay_next') === 'true');
-    }
     initMediaSession();
-
     initVideoStream();
     setupPlayerEvents();
     setupKeyboardShortcuts();
@@ -93,9 +130,7 @@ document.addEventListener('DOMContentLoaded', () => {
     checkAndShowResumeBanner();
     initYouTubePlayerControls();
     initYouTubeScrubPreview();
-    if (localStorage.getItem('jav_lights_off') === '1') {
-        applyLightsOffState(true, true);
-    }
+    initMobileSwipeGestures();
     updateProDeckSummary();
 });
 
@@ -119,20 +154,28 @@ function getEffectiveCurrentTime() {
 // ==================== STREAM INITIALIZATION & SWITCHING ====================
 
 let subtitleUserDisabled = false;
+
 function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
-    if (!video) return;
+    if (!video || !movieId) return;
+
+    if (hlsReconnectTimer) {
+        clearTimeout(hlsReconnectTimer);
+        hlsReconnectTimer = null;
+    }
+    if (subtitleInitTimer) {
+        clearTimeout(subtitleInitTimer);
+        subtitleInitTimer = null;
+    }
+
     const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent) ||
                   (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
     const isSafari = /^((?!chrome|android).)*safari/i.test(navigator.userAgent);
 
-    const streamSelect = document.getElementById('stream-mode-select');
-    // Check user's locked preference in localStorage
-    const userPref = localStorage.getItem('preferred_stream_mode');
-    
-    // Determine target mode:
-    // 1. If user explicitly chose a preference ('direct' | 'hls' | 'remux'), LOCK ONTO IT 100%!
-    // 2. Otherwise default: for iOS or MKV files, default to HLS; otherwise direct
-    const ext = (video && video.dataset.extension ? video.dataset.extension : '').toLowerCase();
+    const streamSelect = $id('stream-mode-select');
+    let userPref = null;
+    try { userPref = localStorage.getItem('preferred_stream_mode'); } catch (e) {}
+
+    const ext = (video.dataset.extension || '').toLowerCase();
     let modeToUse = 'direct';
 
     if (userPref && ['direct', 'hls', 'remux'].includes(userPref)) {
@@ -140,26 +183,30 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
     } else if (streamSelect && ['direct', 'hls', 'remux'].includes(streamSelect.value)) {
         modeToUse = streamSelect.value;
     } else {
-        // Auto default when user hasn't explicitly chosen:
         modeToUse = (isIOS || isSafari || ext === '.mkv') ? 'hls' : 'direct';
     }
 
     currentActiveMode = modeToUse;
     syncStreamModeButtons(modeToUse);
 
-    const badgeEl = document.getElementById('active-stream-badge');
+    if (modeToUse !== 'direct' && activePreloadAbort) {
+        try { activePreloadAbort.abort(); } catch (e) {}
+        activePreloadAbort = null;
+        isPreloading = false;
+    }
+
+    const badgeEl = $id('active-stream-badge');
 
     if (hlsInstance) {
-        try {
-            hlsInstance.destroy();
-        } catch (e) {}
+        try { hlsInstance.destroy(); } catch (e) {}
         hlsInstance = null;
     }
 
     streamTimeOffset = Math.max(0, Math.floor(startOffsetSec || 0));
 
-    const hlsUrl = `/hls/${movieId}/master.m3u8` + (streamTimeOffset > 0 ? `?start=${streamTimeOffset}` : '');
-    const directUrl = `/stream/${movieId}`;
+    const safeId = encodeURIComponent(movieId);
+    const hlsUrl = `/hls/${safeId}/master.m3u8` + (streamTimeOffset > 0 ? `?start=${streamTimeOffset}` : '');
+    const directUrl = `/stream/${safeId}`;
 
     if (badgeEl) {
         if (modeToUse === 'hls') {
@@ -175,12 +222,16 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
     }
 
     const applySavedPlaybackRate = () => {
-        const speedEl = document.getElementById('speed-select');
-        const rate = speedEl ? parseFloat(speedEl.value || '1') : parseFloat(localStorage.getItem('player_playback_rate') || '1');
+        const speedEl = $id('speed-select');
+        let rate = speedEl ? parseFloat(speedEl.value || '1') : 1;
+        if (isNaN(rate) || rate <= 0) {
+            try { rate = parseFloat(localStorage.getItem('player_playback_rate') || '1'); } catch (e) { rate = 1; }
+        }
         if (video && !isNaN(rate) && rate > 0) {
             video.playbackRate = rate;
         }
     };
+
     const startOrKeepPaused = () => {
         applySavedPlaybackRate();
         if (shouldPlay) tryAutoplayOrShowOverlay();
@@ -191,12 +242,15 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
         const hh = String(Math.floor(streamTimeOffset / 3600)).padStart(2, '0');
         const mm = String(Math.floor((streamTimeOffset % 3600) / 60)).padStart(2, '0');
         const ss = String(Math.floor(streamTimeOffset % 60)).padStart(2, '0');
-        video.src = `/stream/${movieId}?remux=1&start=${hh}:${mm}:${ss}`;
+        video.src = `/stream/${safeId}?remux=1&start=${hh}:${mm}:${ss}`;
         video.load();
         startOrKeepPaused();
     } else if (modeToUse === 'hls') {
         if (window.Hls && Hls.isSupported()) {
             const isMobileDevice = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+            let hlsNetworkRetries = 0;
+            let hlsMediaRetries = 0;
+
             hlsInstance = new Hls({
                 maxBufferLength: 900,
                 maxMaxBufferLength: 1080,
@@ -207,17 +261,22 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
                 enableWorker: true,
                 startFragPrefetch: true
             });
-            hlsInstance.loadSource(hlsUrl);
-            hlsInstance.attachMedia(video);
-            hlsInstance.on(Hls.Events.MANIFEST_PARSED, () => {
+            const localHls = hlsInstance;
+            localHls.loadSource(hlsUrl);
+            localHls.attachMedia(video);
+            localHls.on(Hls.Events.MANIFEST_PARSED, () => {
+                if (hlsInstance !== localHls) return;
                 startOrKeepPaused();
                 renderBufferedBar();
             });
-            hlsInstance.on(Hls.Events.FRAG_LOADED, (event, data) => {
+            localHls.on(Hls.Events.FRAG_LOADED, (event, data) => {
+                if (hlsInstance !== localHls) return;
+                hlsNetworkRetries = 0;
+                hlsMediaRetries = 0;
                 renderBufferedBar();
                 try {
                     const stats = data && data.frag && data.frag.stats;
-                    const speedBadge = document.getElementById('buffer-speed');
+                    const speedBadge = $id('buffer-speed');
                     if (stats && stats.loaded > 0 && stats.loading && speedBadge) {
                         const ms = (stats.loading.end || performance.now()) - (stats.loading.start || 0);
                         if (ms > 5) {
@@ -228,42 +287,45 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
                     }
                 } catch (e) {}
             });
-            hlsInstance.on(Hls.Events.BUFFER_APPENDED, () => {
+            localHls.on(Hls.Events.BUFFER_APPENDED, () => {
+                if (hlsInstance !== localHls) return;
                 renderBufferedBar();
             });
-            hlsInstance.on(Hls.Events.ERROR, (event, data) => {
-                if (data.fatal) {
-                    console.warn('HLS stream fatal error:', data.details);
-                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                        hlsInstance.startLoad();
-                    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                        hlsInstance.recoverMediaError();
-                    } else {
-                        // Keep current mode, do NEVER bounce back to direct!
-                        showPlayerNotice('HLS สตรีมกำลังเชื่อมต่อใหม่...');
-                        try { hlsInstance.destroy(); } catch (e) {}
-                        hlsInstance = null;
-                        setTimeout(() => {
-                            if (currentActiveMode === 'hls') {
-                                initVideoStream(getEffectiveCurrentTime(), !video.paused);
-                            }
-                        }, 1500);
-                    }
+            localHls.on(Hls.Events.ERROR, (event, data) => {
+                if (hlsInstance !== localHls || !data || !data.fatal) return;
+                console.warn('HLS stream fatal error:', data.details);
+                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && hlsNetworkRetries < 4) {
+                    hlsNetworkRetries += 1;
+                    localHls.startLoad();
+                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hlsMediaRetries < 3) {
+                    hlsMediaRetries += 1;
+                    localHls.recoverMediaError();
+                } else {
+                    showPlayerNotice('HLS สตรีมกำลังเชื่อมต่อใหม่...');
+                    try { localHls.destroy(); } catch (e) {}
+                    if (hlsInstance === localHls) hlsInstance = null;
+                    hlsReconnectTimer = setTimeout(() => {
+                        hlsReconnectTimer = null;
+                        if (currentActiveMode === 'hls') {
+                            initVideoStream(getEffectiveCurrentTime(), video ? !video.paused : false);
+                        }
+                    }, 1800);
                 }
             });
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-            // Native HLS for iOS Safari
             video.src = hlsUrl;
+            video.load();
             startOrKeepPaused();
         } else {
-            // Fallback for browsers with no HLS support
             video.src = directUrl;
+            video.load();
             startOrKeepPaused();
         }
     } else {
         // Direct HTTP 206 Range Stream
         streamTimeOffset = 0;
         video.src = directUrl;
+        video.load();
         if (startOffsetSec > 1) {
             pendingInitialSeek = startOffsetSec;
         }
@@ -271,7 +333,8 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
     }
 
     // Ensure subtitle tracks respect user toggle state
-    setTimeout(() => {
+    subtitleInitTimer = setTimeout(() => {
+        subtitleInitTimer = null;
         try {
             if (video && video.textTracks && video.textTracks.length > 0) {
                 const subTrack = video.textTracks[0];
@@ -286,10 +349,10 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
 }
 
 function syncStreamModeButtons(activeMode) {
-    const btnDirect = document.getElementById('mode-direct');
-    const btnHls = document.getElementById('mode-hls');
-    const btnRemux = document.getElementById('mode-remux');
-    const streamSelect = document.getElementById('stream-mode-select');
+    const btnDirect = $id('mode-direct');
+    const btnHls = $id('mode-hls');
+    const btnRemux = $id('mode-remux');
+    const streamSelect = $id('stream-mode-select');
 
     if (btnDirect) btnDirect.classList.toggle('btn-primary', activeMode === 'direct');
     if (btnHls) btnHls.classList.toggle('btn-primary', activeMode === 'hls');
@@ -302,13 +365,13 @@ function syncStreamModeButtons(activeMode) {
 
 function tryAutoplayOrShowOverlay() {
     if (!video) return;
-    const overlay = document.getElementById('tap-to-play-overlay');
+    const overlay = $id('tap-to-play-overlay');
     const playPromise = video.play();
     if (playPromise !== undefined) {
         playPromise.then(() => {
             if (overlay) overlay.classList.add('hidden');
         }).catch(() => {
-            if (video.paused && overlay) {
+            if (video && video.paused && overlay) {
                 overlay.classList.remove('hidden');
             }
         });
@@ -317,7 +380,7 @@ function tryAutoplayOrShowOverlay() {
 
 function startMobilePlayback() {
     if (!video) return;
-    const overlay = document.getElementById('tap-to-play-overlay');
+    const overlay = $id('tap-to-play-overlay');
     if (overlay) overlay.classList.add('hidden');
     video.play().catch(() => {
         showPlayerNotice('กำลังโหลดสตรีม...');
@@ -328,10 +391,9 @@ function switchStreamMode(mode) {
     if (!video) return;
     const curTime = getEffectiveCurrentTime();
 
-    // Persist user selection permanently in localStorage so it never bounces back
-    localStorage.setItem('preferred_stream_mode', mode);
+    try { localStorage.setItem('preferred_stream_mode', mode); } catch (e) {}
 
-    const streamSelect = document.getElementById('stream-mode-select');
+    const streamSelect = $id('stream-mode-select');
     if (streamSelect && streamSelect.value !== mode) {
         streamSelect.value = mode;
     }
@@ -339,10 +401,10 @@ function switchStreamMode(mode) {
     initVideoStream(curTime > 2 ? curTime : 0);
 
     const modeNames = {
-        'auto': 'อัตโนมัติ',
-        'direct': 'สตรีมตรง (Direct HTTP 206)',
-        'hls': 'HLS (มือถือ / MKV)',
-        'remux': 'Live Remux (แก้เสียง MKV)'
+        auto: 'อัตโนมัติ',
+        direct: 'สตรีมตรง (Direct HTTP 206)',
+        hls: 'HLS (มือถือ / MKV)',
+        remux: 'Live Remux (แก้เสียง MKV)'
     };
     showPlayerNotice(`คงโหมดสตรีม: ${modeNames[mode] || mode}`);
 }
@@ -369,13 +431,9 @@ function seekToTime(targetSec) {
         if (bufferedHlsDur <= 0 && video.buffered && video.buffered.length > 0) {
             bufferedHlsDur = video.buffered.end(video.buffered.length - 1);
         }
-        // If target is within already-generated/buffered HLS range, seek natively inside buffer
         if (localTarget >= 0 && bufferedHlsDur > 4 && localTarget <= bufferedHlsDur - 1.5) {
-            try {
-                video.currentTime = localTarget;
-            } catch (e) {}
+            try { video.currentTime = localTarget; } catch (e) {}
         } else {
-            // Seek FFmpeg to new timestamp immediately
             showPlayerNotice(`กำลังข้ามไปที่ ${formatSeconds(clampedSec)}...`);
             initVideoStream(clampedSec, !video.paused);
         }
@@ -400,34 +458,30 @@ function setupPlayerEvents() {
         if (pendingInitialSeek !== null && currentActiveMode === 'direct') {
             const target = pendingInitialSeek;
             pendingInitialSeek = null;
-            try {
-                video.currentTime = target;
-            } catch (e) {}
+            try { video.currentTime = target; } catch (e) {}
         }
         applyResumeTime();
     });
 
     video.addEventListener('playing', () => {
-        const overlay = document.getElementById('tap-to-play-overlay');
+        const overlay = $id('tap-to-play-overlay');
         if (overlay) overlay.classList.add('hidden');
     });
 
     video.addEventListener('error', () => {
-        console.warn("Video element error:", video.error);
-        const userPref = localStorage.getItem('preferred_stream_mode');
+        console.warn('Video element error:', video.error);
+        let userPref = null;
+        try { userPref = localStorage.getItem('preferred_stream_mode'); } catch (e) {}
 
-        // If user manually chose a stream mode, HONOR IT 100% and NEVER bounce automatically!
         if (userPref && ['direct', 'hls', 'remux'].includes(userPref)) {
-            const overlay = document.getElementById('tap-to-play-overlay');
+            const overlay = $id('tap-to-play-overlay');
             if (overlay && video.paused) overlay.classList.remove('hidden');
-            if (video.error && video.error.code === 4) { // MEDIA_ERR_SRC_NOT_SUPPORTED
+            if (video.error && video.error.code === 4) {
                 showPlayerNotice(`เบราว์เซอร์ไม่รองรับไฟล์นี้ในโหมด ${userPref.toUpperCase()} (แนะนำให้เลือกโหมด HLS หรือ Live Remux)`);
             }
             return;
         }
 
-        // Only auto-fallback if user has NOT locked a preference ('auto' mode)
-        // IMPORTANT: Never call switchStreamMode here so user preference is NEVER overwritten!
         if (currentActiveMode === 'direct') {
             const cur = getEffectiveCurrentTime();
             showPlayerNotice('ไฟล์นี้ไม่รองรับสตรีมตรง กำลังเล่นผ่าน HLS ชั่วคราว...');
@@ -435,15 +489,14 @@ function setupPlayerEvents() {
             syncStreamModeButtons('hls');
             initVideoStream(cur);
         } else {
-            const overlay = document.getElementById('tap-to-play-overlay');
+            const overlay = $id('tap-to-play-overlay');
             if (overlay) overlay.classList.remove('hidden');
         }
     });
 
-    // Check A-B Loop & ensure overlay is hidden when playing
     video.addEventListener('timeupdate', () => {
         if (!video.paused && video.currentTime > 0) {
-            const overlay = document.getElementById('tap-to-play-overlay');
+            const overlay = $id('tap-to-play-overlay');
             if (overlay && !overlay.classList.contains('hidden')) {
                 overlay.classList.add('hidden');
             }
@@ -451,15 +504,15 @@ function setupPlayerEvents() {
         const cur = getEffectiveCurrentTime();
         if (loopA !== null && loopB !== null && cur >= loopB) {
             const nowMs = Date.now();
-            if (!window._lastLoopSeekMs || nowMs - window._lastLoopSeekMs > 1200) {
-                window._lastLoopSeekMs = nowMs;
+            if (nowMs - lastLoopSeekMs > 1200) {
+                lastLoopSeekMs = nowMs;
                 seekToTime(loopA);
             }
         }
     });
 
     video.addEventListener('play', () => {
-        const overlay = document.getElementById('tap-to-play-overlay');
+        const overlay = $id('tap-to-play-overlay');
         if (overlay) overlay.classList.add('hidden');
         if (!saveProgressInterval) {
             saveProgressInterval = setInterval(saveWatchProgress, 5000);
@@ -483,20 +536,38 @@ function setupPlayerEvents() {
         triggerAutoPlayNextCountdown();
     });
 
-    // Clean up HLS session when leaving page
     window.addEventListener('pagehide', () => {
-        if (movieId) {
+        if (saveProgressInterval) clearInterval(saveProgressInterval);
+        if (bufferMonitorInterval) clearInterval(bufferMonitorInterval);
+        if (hlsReconnectTimer) clearTimeout(hlsReconnectTimer);
+        if (subtitleInitTimer) clearTimeout(subtitleInitTimer);
+        if (activePreloadAbort) {
+            try { activePreloadAbort.abort(); } catch (e) {}
+        }
+        if (movieId && video) {
+            const dur = getEffectiveDuration();
+            const cur = getEffectiveCurrentTime();
+            if (isFinite(dur) && dur > 0 && cur > 3) {
+                try {
+                    const blob = new Blob(
+                        [JSON.stringify({ movie_id: movieId, current_time: cur, duration: dur })],
+                        { type: 'application/json' }
+                    );
+                    navigator.sendBeacon('/api/history', blob);
+                } catch (e) {}
+            }
             try {
-                navigator.sendBeacon(`/api/hls/stop/${movieId}`);
+                navigator.sendBeacon(`/api/hls/stop/${encodeURIComponent(movieId)}`);
             } catch (e) {}
         }
     });
 }
 
 function checkAndShowResumeBanner() {
+    if (!video) return;
     const savedTime = parseFloat(video.dataset.resumeTime || 0);
-    const banner = document.getElementById('resume-banner');
-    const bannerText = document.getElementById('resume-banner-text');
+    const banner = $id('resume-banner');
+    const bannerText = $id('resume-banner-text');
     if (!banner || isNaN(savedTime) || savedTime < 10) return;
 
     const dur = getEffectiveDuration();
@@ -509,8 +580,9 @@ function checkAndShowResumeBanner() {
 }
 
 function confirmResumePlayback() {
+    if (!video) return;
     const savedTime = parseFloat(video.dataset.resumeTime || 0);
-    const banner = document.getElementById('resume-banner');
+    const banner = $id('resume-banner');
     if (banner) banner.style.display = 'none';
     if (!isNaN(savedTime) && savedTime > 0) {
         resumeApplied = true;
@@ -521,16 +593,15 @@ function confirmResumePlayback() {
 }
 
 function dismissResumeBanner() {
-    const banner = document.getElementById('resume-banner');
+    const banner = $id('resume-banner');
     if (banner) banner.style.display = 'none';
     resumeApplied = true;
     seekToTime(0);
-    video.play().catch(() => {});
+    if (video) video.play().catch(() => {});
 }
 
 function applyResumeTime() {
     if (resumeApplied) return;
-    // Handled explicitly via Resume Banner so user can choose
 }
 
 // ==================== SMART VIDEO BUFFER MONITOR & 15-MIN PRELOADER ====================
@@ -573,8 +644,8 @@ function formatBufferTime(sec) {
 function renderBufferedBar() {
     if (!video) return;
     const dur = getEffectiveDuration();
-    const rangesContainer = document.getElementById('yt-buffered-ranges');
-    const bufferedBar = document.getElementById('yt-progress-buffered');
+    const rangesContainer = $id('yt-buffered-ranges');
+    const bufferedBar = $id('yt-progress-buffered');
     if (dur <= 0 || !video.buffered) return;
 
     const nativeSegments = [];
@@ -586,7 +657,7 @@ function renderBufferedBar() {
     }
     const mergedNative = mergeTimeSegments(nativeSegments, 0.6);
     const mergedPreload = currentActiveMode === 'direct'
-        ? mergeTimeSegments(preloadedTimeRanges.map(r => ({
+        ? mergeTimeSegments(preloadedTimeRanges.map((r) => ({
             start: Math.max(0, Math.min(dur, r.start)),
             end: Math.max(0, Math.min(dur, r.end))
         })), 1.0)
@@ -629,29 +700,23 @@ function renderBufferedBar() {
 }
 
 function initVideoBufferMonitor() {
-    const pill = document.getElementById('buffer-indicator');
-    const txt = document.getElementById('buffer-text');
-    const speedBadge = document.getElementById('buffer-speed');
+    const pill = $id('buffer-indicator');
+    const txt = $id('buffer-text');
+    const speedBadge = $id('buffer-speed');
     const dot = pill ? pill.querySelector('.buffer-dot') : null;
-    if (!pill || !txt) return;
+    if (!pill || !txt || !video) return;
 
-    if (video) {
-        video.preload = 'auto';
-    }
+    video.preload = 'auto';
 
-    // Listen to native media buffering & progress events (including while paused!)
     video.addEventListener('waiting', () => {
         txt.innerText = 'Buffer: กำลังโหลด...';
-        if (dot) {
-            dot.className = 'buffer-dot buffering';
-        }
+        if (dot) dot.className = 'buffer-dot buffering';
         renderBufferedBar();
     });
 
     video.addEventListener('seeked', () => {
-        // Re-align sequential preloader to new seek position if outside cached ranges
         const cur = video.currentTime || 0;
-        const inCached = preloadedTimeRanges.some(r => cur >= r.start - 2 && cur <= r.end);
+        const inCached = preloadedTimeRanges.some((r) => cur >= r.start - 2 && cur <= r.end);
         if (!inCached) {
             nextPreloadByte = -1;
         }
@@ -659,7 +724,7 @@ function initVideoBufferMonitor() {
         updateBufferStatus();
     });
 
-    ['progress', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'playing'].forEach(evt => {
+    ['progress', 'loadedmetadata', 'loadeddata', 'canplay', 'canplaythrough', 'playing'].forEach((evt) => {
         video.addEventListener(evt, () => {
             renderBufferedBar();
             updateBufferStatus();
@@ -669,16 +734,14 @@ function initVideoBufferMonitor() {
     function getBufferedAheadSec() {
         if (!video || !video.buffered || video.buffered.length === 0) return 0;
         const cur = video.currentTime || 0;
-        let aheadSec = 0;
         for (let i = 0; i < video.buffered.length; i++) {
             const start = video.buffered.start(i);
             const end = video.buffered.end(i);
             if (cur >= start - 1.5 && cur <= end) {
-                aheadSec = Math.max(0, end - cur);
-                break;
+                return Math.max(0, end - cur);
             }
         }
-        return aheadSec;
+        return 0;
     }
 
     function getTotalLookaheadSec() {
@@ -697,6 +760,13 @@ function initVideoBufferMonitor() {
         return Math.max(nativeAhead, cachedAhead);
     }
 
+    function setDotStyle(cls, color, glow) {
+        if (!dot) return;
+        dot.className = cls;
+        dot.style.background = color;
+        dot.style.boxShadow = glow;
+    }
+
     function updateBufferStatus() {
         if (!video) return;
         const nativeAhead = getBufferedAheadSec();
@@ -708,50 +778,26 @@ function initVideoBufferMonitor() {
 
         if (totalAhead >= effectiveGoal - 3 && effectiveGoal > 10) {
             txt.innerText = `Buffer: +${formatBufferTime(totalAhead)} (ครบเป้า 15m ✓)`;
-            if (dot) {
-                dot.className = 'buffer-dot';
-                dot.style.background = '#10b981';
-                dot.style.boxShadow = '0 0 10px #10b981';
-            }
+            setDotStyle('buffer-dot', '#10b981', '0 0 10px #10b981');
         } else if (totalAhead >= 60) {
             txt.innerText = `Buffer: +${formatBufferTime(totalAhead)} / 15m`;
-            if (dot) {
-                dot.className = 'buffer-dot';
-                dot.style.background = '#10b981';
-                dot.style.boxShadow = '0 0 10px #10b981';
-            }
+            setDotStyle('buffer-dot', '#10b981', '0 0 10px #10b981');
         } else if (nativeAhead >= 8 || totalAhead >= 15) {
             txt.innerText = `Buffer: +${formatBufferTime(totalAhead)} / 15m`;
-            if (dot) {
-                dot.className = 'buffer-dot';
-                dot.style.background = '#38bdf8';
-                dot.style.boxShadow = '0 0 8px #38bdf8';
-            }
+            setDotStyle('buffer-dot', '#38bdf8', '0 0 8px #38bdf8');
         } else if (nativeAhead > 0.5) {
             txt.innerText = `Buffer: +${Math.round(nativeAhead)}s (กำลังแคช)`;
-            if (dot) {
-                dot.className = 'buffer-dot buffering';
-                dot.style.background = '#f59e0b';
-                dot.style.boxShadow = '0 0 8px #f59e0b';
-            }
+            setDotStyle('buffer-dot buffering', '#f59e0b', '0 0 8px #f59e0b');
         } else {
-            if (video.paused && video.currentTime === 0) {
-                txt.innerText = 'Buffer: พร้อมเล่น (เป้า 15m)';
-            } else {
-                txt.innerText = 'Buffer: กำลังโหลด...';
-            }
-            if (dot) {
-                dot.className = 'buffer-dot buffering';
-                dot.style.background = '#f59e0b';
-                dot.style.boxShadow = '0 0 8px #f59e0b';
-            }
+            txt.innerText = (video.paused && video.currentTime === 0)
+                ? 'Buffer: พร้อมเล่น (เป้า 15m)'
+                : 'Buffer: กำลังโหลด...';
+            setDotStyle('buffer-dot buffering', '#f59e0b', '0 0 8px #f59e0b');
         }
     }
 
-    // Active Preload Worker: sequentially fetches 8MB HTTP 206 chunks into browser cache
-    // up to 15 minutes (900s) ahead of current playback position.
     async function triggerActivePreloader() {
-        if (currentActiveMode !== 'direct' || !video || video.ended || video.readyState < 1) {
+        if (document.hidden || currentActiveMode !== 'direct' || !video || !movieId || video.ended || video.readyState < 1) {
             return;
         }
 
@@ -760,7 +806,6 @@ function initVideoBufferMonitor() {
         if (dur <= 0) return;
 
         const nativeAhead = getBufferedAheadSec();
-        // Yield bandwidth to native <video> if immediate playback buffer is low
         if (nativeAhead < 8 && !video.paused) return;
 
         const totalAhead = getTotalLookaheadSec();
@@ -772,7 +817,7 @@ function initVideoBufferMonitor() {
             ? (detectedFileSizeBytes / dur)
             : (2.5 * 1024 * 1024);
 
-        const chunkBytes = 8 * 1024 * 1024; // 8MB sequential chunk (matches streamer.py max chunk)
+        const chunkBytes = 8 * 1024 * 1024;
         let startByte;
         if (nextPreloadByte >= 0) {
             startByte = nextPreloadByte;
@@ -781,9 +826,7 @@ function initVideoBufferMonitor() {
             startByte = Math.floor((targetSec * estBytesPerSec) / (512 * 1024)) * (512 * 1024);
         }
 
-        if (detectedFileSizeBytes > 0 && startByte >= detectedFileSizeBytes) {
-            return;
-        }
+        if (detectedFileSizeBytes > 0 && startByte >= detectedFileSizeBytes) return;
         const endByte = detectedFileSizeBytes > 0
             ? Math.min(detectedFileSizeBytes - 1, startByte + chunkBytes - 1)
             : (startByte + chunkBytes - 1);
@@ -798,61 +841,78 @@ function initVideoBufferMonitor() {
         lastPreloadOffset = startByte;
         preloadedBuckets.add(bucketKey);
         isPreloading = true;
+
         if (activePreloadAbort) {
             try { activePreloadAbort.abort(); } catch (e) {}
         }
-        activePreloadAbort = new AbortController();
+        const reqController = new AbortController();
+        activePreloadAbort = reqController;
+        const reqMovieId = movieId;
 
         const tStart = performance.now();
         try {
-            const res = await fetch(`/stream/${movieId}`, {
-                headers: { 'Range': `bytes=${startByte}-${endByte}` },
+            const res = await fetch(`/stream/${encodeURIComponent(reqMovieId)}`, {
+                headers: { Range: `bytes=${startByte}-${endByte}` },
                 cache: 'force-cache',
-                signal: activePreloadAbort.signal
+                signal: reqController.signal
             });
-            if (res.ok || res.status === 206) {
-                const cr = res.headers.get('Content-Range');
-                if (cr) {
-                    const m = cr.match(/\/(\d+)$/);
-                    if (m) detectedFileSizeBytes = parseInt(m[1], 10);
-                }
-                const buf = await res.arrayBuffer();
-                const elapsed = (performance.now() - tStart) / 1000;
-                if (elapsed > 0.02 && buf.byteLength > 0 && speedBadge) {
-                    const mbps = ((buf.byteLength * 8) / elapsed / (1024 * 1024)).toFixed(1);
-                    speedBadge.innerText = `${mbps} Mbps`;
-                    speedBadge.style.display = 'inline-block';
-                }
 
-                const bps = (detectedFileSizeBytes > 0 && dur > 0)
-                    ? (detectedFileSizeBytes / dur)
-                    : estBytesPerSec;
-                const segStartSec = startByte / bps;
-                const segEndSec = Math.min(dur, (startByte + buf.byteLength) / bps);
-                preloadedTimeRanges.push({ start: segStartSec, end: segEndSec });
-                preloadedTimeRanges = mergeTimeSegments(preloadedTimeRanges, 1.0);
-                nextPreloadByte = startByte + buf.byteLength;
+            // Only consume HTTP 206 Partial Content; abort immediately if server sent 200 full file
+            if (res.status !== 206) {
+                reqController.abort();
+                preloadedBuckets.delete(bucketKey);
+                return;
+            }
 
-                renderBufferedBar();
-                updateBufferStatus();
+            const cr = res.headers.get('Content-Range');
+            if (cr) {
+                const m = cr.match(/\/(\d+)$/);
+                if (m) detectedFileSizeBytes = parseInt(m[1], 10);
+            }
 
-                // Chain next chunk smoothly if still below 15-min goal
-                if ((segEndSec - (video.currentTime || 0)) < BUFFER_TARGET_SEC && segEndSec < dur - 1) {
-                    setTimeout(() => {
-                        if (!isPreloading) triggerActivePreloader();
-                    }, 120);
-                }
+            const buf = await res.arrayBuffer();
+            if (reqController.signal.aborted || reqMovieId !== movieId || currentActiveMode !== 'direct') {
+                return;
+            }
+
+            const elapsed = (performance.now() - tStart) / 1000;
+            if (elapsed > 0.02 && buf.byteLength > 0 && speedBadge) {
+                const mbps = ((buf.byteLength * 8) / elapsed / (1024 * 1024)).toFixed(1);
+                speedBadge.innerText = `${mbps} Mbps`;
+                speedBadge.style.display = 'inline-block';
+            }
+
+            const bps = (detectedFileSizeBytes > 0 && dur > 0)
+                ? (detectedFileSizeBytes / dur)
+                : estBytesPerSec;
+            const segStartSec = startByte / bps;
+            const segEndSec = Math.min(dur, (startByte + buf.byteLength) / bps);
+            preloadedTimeRanges.push({ start: segStartSec, end: segEndSec });
+            preloadedTimeRanges = mergeTimeSegments(preloadedTimeRanges, 1.0);
+            nextPreloadByte = startByte + buf.byteLength;
+
+            renderBufferedBar();
+            updateBufferStatus();
+
+            if ((segEndSec - (video.currentTime || 0)) < BUFFER_TARGET_SEC && segEndSec < dur - 1) {
+                setTimeout(() => {
+                    if (!isPreloading && reqMovieId === movieId && currentActiveMode === 'direct') {
+                        triggerActivePreloader();
+                    }
+                }, 140);
             }
         } catch (e) {
             preloadedBuckets.delete(bucketKey);
         } finally {
-            isPreloading = false;
+            if (activePreloadAbort === reqController) {
+                isPreloading = false;
+            }
             renderBufferedBar();
         }
     }
 
-    // Periodic check every 900ms
-    setInterval(() => {
+    bufferMonitorInterval = setInterval(() => {
+        if (document.hidden) return;
         renderBufferedBar();
         updateBufferStatus();
         triggerActivePreloader();
@@ -862,23 +922,25 @@ function initVideoBufferMonitor() {
 // ==================== JAV METADATA FETCHER ====================
 
 async function fetchMovieMetadata(mId) {
-    const btn = document.getElementById('btn-fetch-meta');
+    const targetId = movieId || mId;
+    if (!targetId) return;
+    const btn = $id('btn-fetch-meta');
     if (btn) {
         btn.disabled = true;
-        btn.innerHTML = `<span class="spinner" style="width:12px; height:12px;"></span> <span>กำลังค้นหา...</span>`;
+        btn.innerHTML = '<span class="spinner" style="width:12px; height:12px;"></span> <span>กำลังค้นหา...</span>';
     }
 
     try {
-        const res = await fetch(`/api/admin/metadata/fetch/${mId}`, { method: 'POST' });
+        const res = await fetch(`/api/admin/metadata/fetch/${encodeURIComponent(targetId)}`, { method: 'POST' });
         const data = await res.json();
 
         if (data.success && data.metadata) {
             const m = data.metadata;
-            if (m.studio) document.getElementById('meta-studio').innerText = m.studio;
-            if (m.release_date) document.getElementById('meta-date').innerText = m.release_date;
-            if (m.director) document.getElementById('meta-director').innerText = m.director;
-            if (m.series) document.getElementById('meta-series').innerText = m.series;
-            if (m.description) document.getElementById('meta-desc').innerText = m.description;
+            if (m.studio) setText('meta-studio', m.studio);
+            if (m.release_date) setText('meta-date', m.release_date);
+            if (m.director) setText('meta-director', m.director);
+            if (m.series) setText('meta-series', m.series);
+            if (m.description) setText('meta-desc', m.description);
             showPlayerNotice(`ดึงข้อมูลสำเร็จ! (${m.studio || 'JAV Network'})`);
         } else {
             showPlayerNotice(`ไม่พบข้อมูลเพิ่มเติม: ${data.error || data.message || 'ไม่มีในฐานข้อมูล'}`);
@@ -902,7 +964,7 @@ async function saveWatchProgress() {
     if (!video || !movieId) return;
     const dur = getEffectiveDuration();
     const cur = getEffectiveCurrentTime();
-    if (isNaN(dur) || dur <= 0 || cur <= 0) return;
+    if (!isFinite(dur) || dur <= 0 || cur <= 0) return;
     if (Math.abs(cur - lastSavedProgressTime) < 3.0) return;
     lastSavedProgressTime = cur;
     try {
@@ -939,17 +1001,21 @@ function seekToExact(sec) {
 
 function setPlaybackSpeed(rate) {
     if (!video) return;
-    video.playbackRate = parseFloat(rate);
+    const parsed = parseFloat(rate);
+    if (isNaN(parsed) || parsed <= 0) return;
+    video.playbackRate = parsed;
     updateProDeckSummary();
-    showPlayerNotice(`ความเร็วการเล่น ${rate}x`);
+    showPlayerNotice(`ความเร็วการเล่น ${parsed}x`);
 }
 
 function setAudioBoost(multiplier) {
     if (!video) return;
     const gainVal = parseFloat(multiplier);
+    if (isNaN(gainVal) || gainVal < 0 || gainVal > 4) return;
     try {
         if (!audioCtx) {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+            if (!AudioContextClass) throw new Error('Web Audio API unsupported');
             audioCtx = new AudioContextClass();
             const source = audioCtx.createMediaElementSource(video);
             gainNode = audioCtx.createGain();
@@ -973,7 +1039,7 @@ function cycleVideoFit() {
     video.classList.remove('fit-cover', 'fit-fill');
     if (fitModes[currentFitIndex] === 'cover') video.classList.add('fit-cover');
     if (fitModes[currentFitIndex] === 'fill') video.classList.add('fit-fill');
-    document.getElementById('fit-label').innerText = fitLabels[currentFitIndex];
+    setText('fit-label', fitLabels[currentFitIndex]);
     showPlayerNotice(fitLabels[currentFitIndex]);
 }
 
@@ -982,8 +1048,10 @@ async function togglePiP() {
     try {
         if (document.pictureInPictureElement) {
             await document.exitPictureInPicture();
-        } else {
+        } else if (typeof video.requestPictureInPicture === 'function') {
             await video.requestPictureInPicture();
+        } else {
+            throw new Error('PiP unsupported');
         }
     } catch (e) {
         showPlayerNotice('ไม่รองรับโหมด Picture-in-Picture');
@@ -991,15 +1059,15 @@ async function togglePiP() {
 }
 
 function toggleTheaterMode() {
-    const container = document.getElementById('main-player-container');
+    const container = $id('main-player-container');
     if (container) container.classList.toggle('theater-expanded');
     showPlayerNotice('สลับขนาดหน้าจอโรงภาพยนตร์');
 }
 
 function applyLightsOffState(isOff, silent = false) {
     document.body.classList.toggle('lights-off', isOff);
-    const btn = document.getElementById('btn-lights-off');
-    const lbl = document.getElementById('lights-off-label');
+    const btn = $id('btn-lights-off');
+    const lbl = $id('lights-off-label');
     if (btn) btn.classList.toggle('is-lights-off', isOff);
     if (lbl) lbl.innerText = isOff ? 'เปิดไฟ' : 'โหมดมืด';
     try { localStorage.setItem('jav_lights_off', isOff ? '1' : '0'); } catch (e) {}
@@ -1020,35 +1088,46 @@ function toggleLightsOff(forceState) {
 function setLoopPoint(point) {
     if (!video) return;
     const cur = getEffectiveCurrentTime();
+    const btnA = $id('btn-loop-a');
+    const btnB = $id('btn-loop-b');
+    const btnClear = $id('btn-loop-clear');
+
     if (point === 'A') {
         loopA = cur;
-        document.getElementById('btn-loop-a').innerText = `A: ${formatSeconds(loopA)}`;
-        document.getElementById('btn-loop-a').classList.add('btn-primary');
-        document.getElementById('btn-loop-clear').style.display = 'inline-flex';
+        if (btnA) {
+            btnA.innerText = `A: ${formatSeconds(loopA)}`;
+            btnA.classList.add('btn-primary');
+        }
+        if (btnClear) btnClear.style.display = 'inline-flex';
         showPlayerNotice(`ตั้งจุดเริ่ม A ที่ ${formatSeconds(loopA)}`);
     } else if (point === 'B') {
         if (loopA === null) {
             loopA = Math.max(0, cur - 10);
-            document.getElementById('btn-loop-a').innerText = `A: ${formatSeconds(loopA)}`;
-            document.getElementById('btn-loop-a').classList.add('btn-primary');
+            if (btnA) {
+                btnA.innerText = `A: ${formatSeconds(loopA)}`;
+                btnA.classList.add('btn-primary');
+            }
         }
         if (cur <= loopA) {
             showPlayerNotice('จุด B ต้องอยู่หลังจุด A');
             return;
         }
         loopB = cur;
-        document.getElementById('btn-loop-b').innerText = `B: ${formatSeconds(loopB)}`;
-        document.getElementById('btn-loop-b').classList.add('btn-primary');
-        document.getElementById('btn-loop-clear').style.display = 'inline-flex';
+        if (btnB) {
+            btnB.innerText = `B: ${formatSeconds(loopB)}`;
+            btnB.classList.add('btn-primary');
+        }
+        if (btnClear) btnClear.style.display = 'inline-flex';
         showPlayerNotice(`เล่นวนซ้ำ ${formatSeconds(loopA)} - ${formatSeconds(loopB)}`);
     }
 }
 
-function clearLoop() {
+function clearLoop(silent = false) {
     loopA = null;
     loopB = null;
-    const btnA = document.getElementById('btn-loop-a');
-    const btnB = document.getElementById('btn-loop-b');
+    const btnA = $id('btn-loop-a');
+    const btnB = $id('btn-loop-b');
+    const btnClear = $id('btn-loop-clear');
     if (btnA) {
         btnA.innerText = 'จุด A';
         btnA.classList.remove('btn-primary');
@@ -1057,28 +1136,31 @@ function clearLoop() {
         btnB.innerText = 'จุด B';
         btnB.classList.remove('btn-primary');
     }
-    const btnClear = document.getElementById('btn-loop-clear');
     if (btnClear) btnClear.style.display = 'none';
-    showPlayerNotice('ยกเลิกการเล่นวนซ้ำแล้ว');
+    if (!silent) showPlayerNotice('ยกเลิกการเล่นวนซ้ำแล้ว');
 }
 
 // ==================== SCENE MARKERS ====================
 
 function renderMarkers(markers) {
-    const container = document.getElementById('markers-list');
+    const container = $id('markers-list');
     if (!container) return;
     if (!markers || markers.length === 0) {
-        container.innerHTML = `<span style="font-size:12px; color:var(--text-muted);">กด "ปักหมุดฉากนี้" เพื่อบันทึกนาทีสำคัญ</span>`;
+        container.innerHTML = '<span style="font-size:12px; color:var(--text-muted);">กด "ปักหมุดฉากนี้" เพื่อบันทึกนาทีสำคัญ</span>';
         return;
     }
 
-    container.innerHTML = markers.map(m => `
-        <div class="marker-chip" onclick="seekToExact(${m.time_sec})">
-            <span style="font-family:'JetBrains Mono',monospace; font-weight:600; color:var(--accent);">${formatSeconds(m.time_sec)}</span>
-            <span>${escapeHtml(m.label)}</span>
-            <span class="del-marker" title="ลบหมุดนี้" onclick="deleteMarker(event, ${m.id})">✕</span>
-        </div>
-    `).join('');
+    container.innerHTML = markers.map((m) => {
+        const sec = Number(m.time_sec) || 0;
+        const mId = Number(m.id) || 0;
+        return `
+            <div class="marker-chip" onclick="seekToExact(${sec})">
+                <span style="font-family:'JetBrains Mono',monospace; font-weight:600; color:var(--accent);">${formatSeconds(sec)}</span>
+                <span>${escapeHtml(m.label)}</span>
+                <span class="del-marker" title="ลบหมุดนี้" onclick="deleteMarker(event, ${mId})">✕</span>
+            </div>
+        `;
+    }).join('');
 }
 
 async function addSceneMarker() {
@@ -1086,11 +1168,12 @@ async function addSceneMarker() {
     const t = Math.floor(getEffectiveCurrentTime());
     const label = `ฉาก ${formatSeconds(t)}`;
     try {
-        const res = await fetch(`/api/markers/${movieId}`, {
+        const res = await fetch(`/api/markers/${encodeURIComponent(movieId)}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ time_sec: t, label })
         });
+        if (!res.ok) return;
         const data = await res.json();
         if (data.markers) {
             renderMarkers(data.markers);
@@ -1100,9 +1183,11 @@ async function addSceneMarker() {
 }
 
 async function deleteMarker(e, markerId) {
-    e.stopPropagation();
+    if (e) e.stopPropagation();
+    if (!movieId) return;
     try {
-        const res = await fetch(`/api/markers/${movieId}?marker_id=${markerId}`, { method: 'DELETE' });
+        const res = await fetch(`/api/markers/${encodeURIComponent(movieId)}?marker_id=${encodeURIComponent(markerId)}`, { method: 'DELETE' });
+        if (!res.ok) return;
         const data = await res.json();
         if (data.markers) renderMarkers(data.markers);
     } catch (err) {}
@@ -1137,14 +1222,14 @@ async function setCurrentFrameAsPoster() {
     const ts = Math.floor(getEffectiveCurrentTime() || 120);
     showPlayerNotice('กำลังบันทึกฉากนี้เป็นรูปปก...');
     try {
-        const res = await fetch(`/api/movie/${movieId}/capture-poster`, {
+        const res = await fetch(`/api/movie/${encodeURIComponent(movieId)}/capture-poster`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ timestamp_sec: ts })
         });
         const data = await res.json();
         if (data.success) {
-            video.poster = `/poster/${movieId}?t=${Date.now()}`;
+            video.poster = `/poster/${encodeURIComponent(movieId)}?t=${Date.now()}`;
             showPlayerNotice('ตั้งเป็นรูปปกเรื่องนี้เรียบร้อยแล้ว');
         } else {
             showPlayerNotice('เกิดข้อผิดพลาด: ' + (data.error || ''));
@@ -1157,14 +1242,16 @@ async function setCurrentFrameAsPoster() {
 // ==================== FAVORITE & SAVE CLIP ====================
 
 async function togglePlayerFavorite(id) {
-    const targetId = id || movieId;
-    const btn = document.getElementById('fav-btn-player');
+    const targetId = movieId || id;
+    if (!targetId) return;
+    const btn = $id('fav-btn-player');
     try {
         const res = await fetch('/api/favorite', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ movie_id: targetId })
         });
+        if (!res.ok) return;
         const data = await res.json();
         const svg = btn ? btn.querySelector('svg') : null;
         if (data.is_favorite) {
@@ -1180,10 +1267,11 @@ async function togglePlayerFavorite(id) {
 }
 
 async function togglePlayerSaveClip(id) {
-    const targetId = id || movieId;
-    const btn = document.getElementById('save-btn-player');
-    const lbl = document.getElementById('save-btn-label');
-    const ytBtn = document.getElementById('yt-btn-bookmark');
+    const targetId = movieId || id;
+    if (!targetId) return;
+    const btn = $id('save-btn-player');
+    const lbl = $id('save-btn-label');
+    const ytBtn = $id('yt-btn-bookmark');
 
     try {
         const res = await fetch('/api/save', {
@@ -1191,17 +1279,18 @@ async function togglePlayerSaveClip(id) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ movie_id: targetId })
         });
+        if (!res.ok) return;
         const data = await res.json();
 
         if (btn) {
-            btn.classList.toggle('btn-primary', data.is_saved);
+            btn.classList.toggle('btn-primary', Boolean(data.is_saved));
             const svg = btn.querySelector('svg');
             if (svg) svg.setAttribute('fill', data.is_saved ? 'currentColor' : 'none');
         }
         if (lbl) lbl.innerText = data.is_saved ? 'บันทึกแล้ว' : 'ไว้ดูทีหลัง';
 
         if (ytBtn) {
-            ytBtn.classList.toggle('active', data.is_saved);
+            ytBtn.classList.toggle('active', Boolean(data.is_saved));
             const ytSvg = ytBtn.querySelector('svg');
             if (ytSvg) {
                 ytSvg.setAttribute('fill', data.is_saved ? '#f59e0b' : 'none');
@@ -1215,16 +1304,38 @@ async function togglePlayerSaveClip(id) {
 
 // ==================== KEYBOARD SHORTCUTS ====================
 
+function isAnyPlayerModalOpen() {
+    const hotkeys = $id('hotkeys-modal');
+    const pl = $id('player-playlist-modal');
+    return Boolean((hotkeys && hotkeys.classList.contains('is-active')) || (pl && pl.classList.contains('is-active')));
+}
+
 function setupKeyboardShortcuts() {
     window.addEventListener('keydown', (e) => {
-        if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) return;
+        const active = document.activeElement;
+        if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) {
+            if (e.code === 'Escape') {
+                closeHotkeysModal();
+                closePlayerPlaylistModal();
+            }
+            return;
+        }
+
+        if (e.code === 'Escape') {
+            if (isAnyPlayerModalOpen()) {
+                closeHotkeysModal();
+                closePlayerPlaylistModal();
+            } else if (document.body.classList.contains('lights-off')) {
+                toggleLightsOff(false);
+            }
+            return;
+        }
+
+        // Ignore browser shortcuts (Ctrl/Cmd/Alt) and pause playback hotkeys while a modal is open
+        if (e.ctrlKey || e.metaKey || e.altKey || isAnyPlayerModalOpen()) return;
+        if (!video) return;
 
         switch (e.code) {
-            case 'Escape':
-                if (document.body.classList.contains('lights-off')) {
-                    toggleLightsOff(false);
-                }
-                break;
             case 'KeyD':
                 e.preventDefault();
                 toggleLightsOff();
@@ -1244,20 +1355,22 @@ function setupKeyboardShortcuts() {
                 e.preventDefault();
                 seekRelative(10);
                 break;
-            case 'ArrowUp':
+            case 'ArrowUp': {
                 e.preventDefault();
                 setPlayerVolume(Math.min(1, (video.volume || 0) + 0.1));
-                const sliderUp = document.getElementById('yt-volume-slider');
+                const sliderUp = $id('yt-volume-slider');
                 if (sliderUp) sliderUp.value = video.volume;
                 showPlayerNotice(`🔊 ระดับเสียง ${Math.round(video.volume * 100)}%`);
                 break;
-            case 'ArrowDown':
+            }
+            case 'ArrowDown': {
                 e.preventDefault();
                 setPlayerVolume(Math.max(0, (video.volume || 0) - 0.1));
-                const sliderDown = document.getElementById('yt-volume-slider');
+                const sliderDown = $id('yt-volume-slider');
                 if (sliderDown) sliderDown.value = video.volume;
                 showPlayerNotice(`🔉 ระดับเสียง ${Math.round(video.volume * 100)}%`);
                 break;
+            }
             case 'KeyF':
                 e.preventDefault();
                 toggleFullscreen();
@@ -1275,29 +1388,29 @@ function setupKeyboardShortcuts() {
                 toggleSubtitles();
                 break;
             case 'Slash':
-                if (e.shiftKey) { // '?' key
+                if (e.shiftKey) {
                     e.preventDefault();
                     toggleHotkeysModal();
                 }
                 break;
             case 'Period':
-                if (e.shiftKey) { // '>' key
+                if (e.shiftKey) {
                     e.preventDefault();
-                    if (video) {
-                        video.playbackRate = Math.min(2.5, Math.round((video.playbackRate + 0.25) * 100) / 100);
-                        showPlayerNotice(`⚡ ความเร็ว ${video.playbackRate}x`);
-                        updateProDeckSummary();
-                    }
+                    video.playbackRate = Math.min(2.5, Math.round((video.playbackRate + 0.25) * 100) / 100);
+                    const sp = $id('speed-select');
+                    if (sp) sp.value = String(video.playbackRate);
+                    showPlayerNotice(`⚡ ความเร็ว ${video.playbackRate}x`);
+                    updateProDeckSummary();
                 }
                 break;
             case 'Comma':
-                if (e.shiftKey) { // '<' key
+                if (e.shiftKey) {
                     e.preventDefault();
-                    if (video) {
-                        video.playbackRate = Math.max(0.25, Math.round((video.playbackRate - 0.25) * 100) / 100);
-                        showPlayerNotice(`⚡ ความเร็ว ${video.playbackRate}x`);
-                        updateProDeckSummary();
-                    }
+                    video.playbackRate = Math.max(0.25, Math.round((video.playbackRate - 0.25) * 100) / 100);
+                    const sp = $id('speed-select');
+                    if (sp) sp.value = String(video.playbackRate);
+                    showPlayerNotice(`⚡ ความเร็ว ${video.playbackRate}x`);
+                    updateProDeckSummary();
                 }
                 break;
             case 'Digit0':
@@ -1310,7 +1423,7 @@ function setupKeyboardShortcuts() {
             case 'Digit7':
             case 'Digit8':
             case 'Digit9': {
-                const pct = parseInt(e.code.replace('Digit', '')) / 10;
+                const pct = parseInt(e.code.replace('Digit', ''), 10) / 10;
                 const dur = getEffectiveDuration();
                 if (dur > 0) {
                     seekToTime(dur * pct);
@@ -1328,7 +1441,7 @@ function toggleSubtitles() {
         return;
     }
     const track = video.textTracks[0];
-    const ccBtn = document.getElementById('yt-btn-cc');
+    const ccBtn = $id('yt-btn-cc');
     if (track.mode === 'showing') {
         track.mode = 'hidden';
         subtitleUserDisabled = true;
@@ -1349,6 +1462,7 @@ function toggleSubtitles() {
 }
 
 let subtitleOffsetSec = 0;
+
 function shiftSubtitleOffset(delta) {
     if (!video || !video.textTracks || video.textTracks.length === 0) {
         showPlayerNotice('ไม่มีซับไตเติลสำหรับเรื่องนี้');
@@ -1359,7 +1473,6 @@ function shiftSubtitleOffset(delta) {
         showPlayerNotice('ซับไตเติลยังโหลดไม่เสร็จ');
         return;
     }
-    // Snapshot cues array before mutating startTime/endTime so live TextTrackCueList re-sorting doesn't skip/double-shift
     const cuesSnapshot = Array.from(track.cues);
     for (let i = 0; i < cuesSnapshot.length; i++) {
         const cue = cuesSnapshot[i];
@@ -1367,14 +1480,13 @@ function shiftSubtitleOffset(delta) {
         cue.endTime = Math.max(cue.startTime + 0.2, cue.endTime + delta);
     }
     subtitleOffsetSec = Math.round((subtitleOffsetSec + delta) * 10) / 10;
-    const badge = document.getElementById('sub-offset-badge');
-    if (badge) {
-        badge.innerText = `${subtitleOffsetSec > 0 ? '+' : ''}${subtitleOffsetSec.toFixed(1)}s`;
-    }
-    showPlayerNotice(`จูนเวลาซับไตเติล: ${subtitleOffsetSec > 0 ? '+' : ''}${subtitleOffsetSec.toFixed(1)} วินาที`);
+    const signStr = `${subtitleOffsetSec > 0 ? '+' : ''}${subtitleOffsetSec.toFixed(1)}`;
+    setText('sub-offset-badge', `${signStr}s`);
+    showPlayerNotice(`จูนเวลาซับไตเติล: ${signStr} วินาที`);
 }
 
 let autoPlayTimer = null;
+
 function toggleAutoPlayNext(enabled) {
     try { localStorage.setItem('player_autoplay_next', enabled ? 'true' : 'false'); } catch (e) {}
     showPlayerNotice(enabled ? 'เปิดเล่นเรื่องถัดไปอัตโนมัติแล้ว' : 'ปิดเล่นเรื่องถัดไปอัตโนมัติ');
@@ -1385,25 +1497,28 @@ function cancelAutoPlayNext() {
         clearInterval(autoPlayTimer);
         autoPlayTimer = null;
     }
-    const overlay = document.getElementById('autoplay-countdown-overlay');
+    const overlay = $id('autoplay-countdown-overlay');
     if (overlay) overlay.style.display = 'none';
 }
 
 function triggerAutoPlayNextCountdown() {
-    if (localStorage.getItem('player_autoplay_next') !== 'true') return;
+    let enabled = false;
+    try { enabled = localStorage.getItem('player_autoplay_next') === 'true'; } catch (e) {}
+    if (!enabled) return;
+
     const list = (relatedDataCache[currentRelatedTab] && relatedDataCache[currentRelatedTab].length > 0)
         ? relatedDataCache[currentRelatedTab]
         : (relatedDataCache.all || []);
-    const nextMovie = list.find(m => String(m.id) !== String(movieId));
+    const nextMovie = list.find((m) => String(m.id) !== String(movieId));
     if (!nextMovie) return;
 
-    const overlay = document.getElementById('autoplay-countdown-overlay');
-    const secEl = document.getElementById('autoplay-countdown-sec');
-    const titleEl = document.getElementById('autoplay-next-title');
-    const playNowBtn = document.getElementById('autoplay-play-now-btn');
+    const overlay = $id('autoplay-countdown-overlay');
+    const secEl = $id('autoplay-countdown-sec');
+    const titleEl = $id('autoplay-next-title');
+    const playNowBtn = $id('autoplay-play-now-btn');
     if (!overlay || !secEl || !titleEl) return;
 
-    const nextUrl = `/player/${nextMovie.id}`;
+    const nextUrl = `/player/${encodeURIComponent(nextMovie.id)}`;
     titleEl.innerText = `${nextMovie.code ? nextMovie.code + ' — ' : ''}${nextMovie.title || ''}`;
     if (playNowBtn) playNowBtn.onclick = () => { window.location.href = nextUrl; };
 
@@ -1434,7 +1549,7 @@ function initMediaSession() {
             artist: actress || 'Unknown Actress',
             album: studio,
             artwork: [
-                { src: `/poster/${movieId}`, sizes: '512x512', type: 'image/jpeg' }
+                { src: `/poster/${encodeURIComponent(movieId)}`, sizes: '512x512', type: 'image/jpeg' }
             ]
         });
         navigator.mediaSession.setActionHandler('play', () => video.play().catch(() => {}));
@@ -1457,66 +1572,56 @@ let relatedDataCache = {
 let currentRelatedTab = 'actress';
 
 async function loadMovieDetailsAndRelated() {
+    if (!movieId) return;
     try {
-        const res = await fetch(`/api/movie/${movieId}`);
+        const res = await fetch(`/api/movie/${encodeURIComponent(movieId)}`);
+        if (!res.ok) return;
         const data = await res.json();
         if (data.movie && data.movie.duration_sec > 0 && video) {
             video.dataset.duration = data.movie.duration_sec;
-            const timeDur = document.getElementById('yt-duration');
-            if (timeDur) timeDur.innerText = formatSeconds(getEffectiveDuration());
+            setText('yt-duration', formatSeconds(getEffectiveDuration()));
         }
         renderMarkers(data.markers || []);
         if (data.variants) {
             renderVariants(data.variants);
         }
 
-        // Cache related pools
         relatedDataCache.actress = data.actress_movies || [];
         relatedDataCache.collection = data.collection_movies || [];
         relatedDataCache.all = data.related || [];
 
-        // Setup Actress Profile Banner
-        const showcaseCard = document.getElementById('actress-showcase-card');
+        const showcaseCard = $id('actress-showcase-card');
         const actressInfo = data.actress_info;
         const movieActress = data.movie ? data.movie.actress : '';
 
         if (showcaseCard && actressInfo && movieActress && movieActress !== 'Unknown Actress') {
             showcaseCard.style.display = 'flex';
-            const nameEl = document.getElementById('actress-name-title');
-            const badgeEl = document.getElementById('actress-stat-badge');
-            const linkEl = document.getElementById('actress-all-link');
-            const avatarEl = document.getElementById('actress-avatar');
-            const tabLabel = document.getElementById('tab-label-actress');
-
-            if (nameEl) nameEl.innerText = actressInfo.name;
-            if (badgeEl) badgeEl.innerText = `${actressInfo.movie_count} เรื่องในคลัง (${actressInfo.total_size_fmt})`;
+            setText('actress-name-title', actressInfo.name);
+            setText('actress-stat-badge', `${actressInfo.movie_count} เรื่องในคลัง (${actressInfo.total_size_fmt})`);
+            const linkEl = $id('actress-all-link');
             if (linkEl) linkEl.href = `/?actress=${encodeURIComponent(actressInfo.name)}`;
-            if (avatarEl) avatarEl.src = `/poster/${movieId}`;
-            if (tabLabel) tabLabel.innerText = `${actressInfo.name} (${relatedDataCache.actress.length})`;
+            const avatarEl = $id('actress-avatar');
+            if (avatarEl) avatarEl.src = `/poster/${encodeURIComponent(movieId)}`;
+            setText('tab-label-actress', `${actressInfo.name} (${relatedDataCache.actress.length})`);
         } else if (showcaseCard) {
             showcaseCard.style.display = 'none';
         }
 
-        // Render initial tab
-        if (relatedDataCache.actress.length > 0) {
-            switchRelatedTab('actress');
-        } else if (relatedDataCache.collection.length > 0) {
-            switchRelatedTab('collection');
-        } else {
-            switchRelatedTab('all');
-        }
+        if (relatedDataCache.actress.length > 0) switchRelatedTab('actress');
+        else if (relatedDataCache.collection.length > 0) switchRelatedTab('collection');
+        else switchRelatedTab('all');
     } catch (e) {
-        console.error("Error loading movie details & related:", e);
+        console.error('Error loading movie details & related:', e);
     }
 }
 
 function switchRelatedTab(tab) {
     currentRelatedTab = tab;
-    document.querySelectorAll('.related-tab-btn').forEach(btn => btn.classList.remove('active'));
-    const activeBtn = document.getElementById(`tab-btn-${tab}`);
+    document.querySelectorAll('.related-tab-btn').forEach((btn) => btn.classList.remove('active'));
+    const activeBtn = $id(`tab-btn-${tab}`);
     if (activeBtn) activeBtn.classList.add('active');
 
-    const relatedGrid = document.getElementById('related-grid');
+    const relatedGrid = $id('related-grid');
     if (!relatedGrid) return;
 
     const list = relatedDataCache[tab] || [];
@@ -1530,25 +1635,29 @@ function switchRelatedTab(tab) {
         return;
     }
 
-    relatedGrid.innerHTML = list.map(m => `
-        <article class="related-card-item">
-            <a href="/player/${m.id}" class="related-card-thumb">
-                <img src="/poster/${m.id}" loading="lazy" class="related-card-img" alt="${escapeHtml(m.title)}">
-                ${m.code ? `<span class="tag tag-code" style="position:absolute; top:4px; left:4px; font-size:9.5px; padding:1px 4px;">${escapeHtml(m.code)}</span>` : ''}
-                ${m.has_sub_thai ? `<span class="tag tag-sub" style="position:absolute; bottom:4px; right:4px; font-size:9px; padding:1px 4px;">ซับไทย</span>` : ''}
-            </a>
-            <div class="related-card-details">
-                <div>
-                    <a href="/?actress=${encodeURIComponent(m.actress)}" class="related-card-actress">${escapeHtml(m.actress)}</a>
-                    <a href="/player/${m.id}" class="related-card-title">${escapeHtml(m.title)}</a>
+    relatedGrid.innerHTML = list.map((m) => {
+        const safeIdUrl = encodeURIComponent(m.id);
+        const qualShort = (m.quality || '').replace(' FHD', '').replace(' Ultra HD', '');
+        return `
+            <article class="related-card-item">
+                <a href="/player/${safeIdUrl}" class="related-card-thumb">
+                    <img src="/poster/${safeIdUrl}" loading="lazy" decoding="async" class="related-card-img" alt="${escapeHtml(m.title)}">
+                    ${m.code ? `<span class="tag tag-code" style="position:absolute; top:4px; left:4px; font-size:9.5px; padding:1px 4px;">${escapeHtml(m.code)}</span>` : ''}
+                    ${m.has_sub_thai ? '<span class="tag tag-sub" style="position:absolute; bottom:4px; right:4px; font-size:9px; padding:1px 4px;">ซับไทย</span>' : ''}
+                </a>
+                <div class="related-card-details">
+                    <div>
+                        <a href="/?actress=${encodeURIComponent(m.actress || '')}" class="related-card-actress">${escapeHtml(m.actress)}</a>
+                        <a href="/player/${safeIdUrl}" class="related-card-title">${escapeHtml(m.title)}</a>
+                    </div>
+                    <div class="related-card-sub">
+                        <span>${escapeHtml(m.size_fmt || '')}</span>
+                        <span>${escapeHtml(qualShort)}</span>
+                    </div>
                 </div>
-                <div class="related-card-sub">
-                    <span>${m.size_fmt || ''}</span>
-                    <span>${(m.quality || '').replace(' FHD','').replace(' Ultra HD','')}</span>
-                </div>
-            </div>
-        </article>
-    `).join('');
+            </article>
+        `;
+    }).join('');
 }
 
 function formatSeconds(sec) {
@@ -1563,7 +1672,7 @@ function formatSeconds(sec) {
 }
 
 function showPlayerNotice(msg) {
-    let el = document.getElementById('player-osd');
+    let el = $id('player-osd');
     if (!el) {
         el = document.createElement('div');
         el.id = 'player-osd';
@@ -1572,20 +1681,25 @@ function showPlayerNotice(msg) {
             top: 16px;
             left: 50%;
             transform: translateX(-50%);
-            background: rgba(15, 17, 26, 0.88);
+            background: rgba(18, 20, 30, 0.84);
             color: #fff;
-            border: 1px solid rgba(255, 255, 255, 0.14);
-            padding: 6px 14px;
-            border-radius: 6px;
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            padding: 7px 15px;
+            border-radius: 999px;
             font-size: 12.5px;
             font-weight: 500;
             pointer-events: none;
             z-index: 40;
-            backdrop-filter: blur(8px);
+            backdrop-filter: saturate(180%) blur(16px);
+            -webkit-backdrop-filter: saturate(180%) blur(16px);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
             transition: opacity 0.2s ease;
+            max-width: calc(100% - 32px);
+            text-align: center;
         `;
-        const stage = document.getElementById('player-frame');
+        const stage = $id('player-frame');
         if (stage) stage.appendChild(el);
+        else return;
     }
     el.innerText = msg;
     el.style.opacity = '1';
@@ -1593,16 +1707,9 @@ function showPlayerNotice(msg) {
     el.fadeTimeout = setTimeout(() => { el.style.opacity = '0'; }, 1400);
 }
 
-function escapeHtml(str) {
-    if (!str) return '';
-    return String(str).replace(/[&<>'"]/g, 
-        tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
-    );
-}
-
 // ==================== YOUTUBE-STYLE CUSTOM PLAYER & SCRUB PREVIEW ====================
 
-let previewFrameCache = new Map();
+const previewFrameCache = new Map();
 let isScrubbing = false;
 let scrubTargetSec = 0;
 let controlsHideTimer = null;
@@ -1610,51 +1717,45 @@ let isFetchingPreviewFrame = false;
 let pendingPreviewBucket = null;
 
 function initYouTubePlayerControls() {
-    const stage = document.getElementById('player-frame');
-    const timeline = document.getElementById('yt-timeline-container');
+    const stage = $id('player-frame');
+    const timeline = $id('yt-timeline-container');
     const controlsBar = stage ? stage.querySelector('.yt-controls-bar') : null;
-    const iconPlay = document.getElementById('yt-icon-play');
-    const iconPause = document.getElementById('yt-icon-pause');
-    const timeCur = document.getElementById('yt-current-time');
-    const timeDur = document.getElementById('yt-duration');
-    const playedBar = document.getElementById('yt-progress-played');
-    const bufferedBar = document.getElementById('yt-progress-buffered');
+    const iconPlay = $id('yt-icon-play');
+    const iconPause = $id('yt-icon-pause');
+    const timeCur = $id('yt-current-time');
+    const timeDur = $id('yt-duration');
+    const playedBar = $id('yt-progress-played');
 
     if (!stage || !video) return;
 
-    // Initial duration render if already in dataset
     const initDur = getEffectiveDuration();
     if (timeDur && initDur > 0) {
         timeDur.innerText = formatSeconds(initDur);
     }
 
-    // Single click: play/pause (or reveal controls on touch), Double click: fullscreen
-    // Mobile Touch: Double-tap left edge (-10s), Double-tap right edge (+10s), cumulative like YouTube
     let clickTimeout = null;
     let controlsWereHiddenOnTouch = false;
     let lastTouchEndMs = 0;
     let touchStartX = 0;
     let touchStartY = 0;
     let lastTapTime = 0;
-    let lastTapZone = null; // 'left' | 'center' | 'right'
+    let lastTapZone = null;
     let singleTapTimer = null;
     let dtAccumSec = 0;
-    let dtActiveDir = null; // 'left' | 'right'
+    let dtActiveDir = null;
     let dtHideTimer = null;
 
     function triggerDoubleTapSeek(dir) {
         const step = dir === 'left' ? -10 : 10;
-        if (dtActiveDir !== dir) {
-            dtAccumSec = 0;
-        }
+        if (dtActiveDir !== dir) dtAccumSec = 0;
         dtActiveDir = dir;
         dtAccumSec += step;
         seekRelative(step);
 
-        const leftEl = document.getElementById('dt-seek-left');
-        const rightEl = document.getElementById('dt-seek-right');
-        const leftLbl = document.getElementById('dt-seek-left-label');
-        const rightLbl = document.getElementById('dt-seek-right-label');
+        const leftEl = $id('dt-seek-left');
+        const rightEl = $id('dt-seek-right');
+        const leftLbl = $id('dt-seek-left-label');
+        const rightLbl = $id('dt-seek-right-label');
 
         if (dir === 'left' && leftEl) {
             if (rightEl) rightEl.classList.remove('active');
@@ -1682,21 +1783,30 @@ function initYouTubePlayerControls() {
         }
     }, { passive: true });
 
+    video.addEventListener('touchmove', (e) => {
+        if (!e.touches || e.touches.length !== 1) return;
+        const dx = Math.abs(e.touches[0].clientX - touchStartX);
+        const dy = Math.abs(e.touches[0].clientY - touchStartY);
+        if (dx > 16 || dy > 16) {
+            clearTimeout(singleTapTimer);
+            singleTapTimer = null;
+        }
+    }, { passive: true });
+
     video.addEventListener('touchend', (e) => {
         if (!e.changedTouches || e.changedTouches.length !== 1) return;
         const t = e.changedTouches[0];
         if (Math.abs(t.clientX - touchStartX) > 16 || Math.abs(t.clientY - touchStartY) > 16) {
-            return; // Ignore drags/swipes
+            return;
         }
         lastTouchEndMs = Date.now();
-        e.preventDefault(); // Prevent ghost click delay
+        e.preventDefault();
 
         const rect = video.getBoundingClientRect();
         const relX = rect.width > 0 ? (t.clientX - rect.left) / rect.width : 0.5;
         const zone = relX <= 0.36 ? 'left' : (relX >= 0.64 ? 'right' : 'center');
         const now = Date.now();
 
-        // If user is already in rapid double-tap seek streak on same side, keep seeking immediately!
         if (dtActiveDir && dtActiveDir === zone && (now - lastTapTime) <= 650) {
             clearTimeout(singleTapTimer);
             singleTapTimer = null;
@@ -1707,7 +1817,6 @@ function initYouTubePlayerControls() {
         }
 
         if (lastTapZone === zone && (now - lastTapTime) <= 300) {
-            // Double tap detected!
             clearTimeout(singleTapTimer);
             singleTapTimer = null;
             lastTapTime = now;
@@ -1719,7 +1828,6 @@ function initYouTubePlayerControls() {
             return;
         }
 
-        // First tap: wait briefly to see if a second tap arrives
         lastTapTime = now;
         lastTapZone = zone;
         clearTimeout(singleTapTimer);
@@ -1737,7 +1845,7 @@ function initYouTubePlayerControls() {
     }, { passive: false });
 
     video.addEventListener('click', () => {
-        if (Date.now() - lastTouchEndMs < 450) return; // Handled by touch handler
+        if (Date.now() - lastTouchEndMs < 450) return;
         if (controlsWereHiddenOnTouch) {
             controlsWereHiddenOnTouch = false;
             resetControlsHideTimer();
@@ -1824,33 +1932,33 @@ function initYouTubePlayerControls() {
         }
     });
 
-    const volSlider = document.getElementById('yt-volume-slider');
+    const volSlider = $id('yt-volume-slider');
     if (volSlider) {
-        volSlider.value = video.volume;
+        volSlider.value = video.muted ? 0 : video.volume;
         updateVolumeIcon(video.volume, video.muted);
     }
 }
 
 function initYouTubeScrubPreview() {
-    const timeline = document.getElementById('yt-timeline-container');
-    const progressBar = document.getElementById('yt-progress-bar');
-    const playedBar = document.getElementById('yt-progress-played');
-    const hoverBar = document.getElementById('yt-progress-hover');
-    const tooltip = document.getElementById('yt-preview-tooltip');
-    const timeBadge = document.getElementById('yt-preview-time');
-    const canvas = document.getElementById('yt-preview-canvas');
-    const spinner = document.getElementById('yt-preview-spinner');
-    const playerFrame = document.getElementById('player-frame');
-    const timeCur = document.getElementById('yt-current-time');
+    const timeline = $id('yt-timeline-container');
+    const progressBar = $id('yt-progress-bar');
+    const playedBar = $id('yt-progress-played');
+    const hoverBar = $id('yt-progress-hover');
+    const tooltip = $id('yt-preview-tooltip');
+    const timeBadge = $id('yt-preview-time');
+    const canvas = $id('yt-preview-canvas');
+    const spinner = $id('yt-preview-spinner');
+    const playerFrame = $id('player-frame');
+    const timeCur = $id('yt-current-time');
 
-    if (!timeline || !progressBar || !tooltip || !canvas || !video) return;
+    if (!timeline || !progressBar || !tooltip || !canvas || !video || !playerFrame) return;
 
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    // Draw initial poster onto preview canvas
     const posterImg = new Image();
     posterImg.crossOrigin = 'anonymous';
-    posterImg.src = video.poster || `/poster/${movieId}`;
+    posterImg.src = video.poster || `/poster/${encodeURIComponent(movieId)}`;
     posterImg.onload = () => {
         try { ctx.drawImage(posterImg, 0, 0, canvas.width, canvas.height); } catch (e) {}
     };
@@ -1874,11 +1982,13 @@ function initYouTubeScrubPreview() {
 
         isFetchingPreviewFrame = true;
         pendingPreviewBucket = null;
+        const reqMovieId = movieId;
 
         const img = new Image();
         img.onload = () => {
             isFetchingPreviewFrame = false;
             if (spinner) spinner.style.display = 'none';
+            if (reqMovieId !== movieId) return;
             try {
                 ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
                 if (previewFrameCache.size > 150) {
@@ -1897,13 +2007,13 @@ function initYouTubeScrubPreview() {
         img.onerror = () => {
             isFetchingPreviewFrame = false;
             if (spinner) spinner.style.display = 'none';
-            if (pendingPreviewBucket !== null && pendingPreviewBucket !== bucket) {
+            if (reqMovieId === movieId && pendingPreviewBucket !== null && pendingPreviewBucket !== bucket) {
                 const nextBucket = pendingPreviewBucket;
                 pendingPreviewBucket = null;
                 requestPreviewFrame(nextBucket);
             }
         };
-        img.src = `/api/preview-frame/${movieId}?t=${bucket}`;
+        img.src = `/api/preview-frame/${encodeURIComponent(reqMovieId)}?t=${bucket}`;
     }
 
     function updateHoverAndTooltip(clientX) {
@@ -1950,7 +2060,6 @@ function initYouTubeScrubPreview() {
         }
     });
 
-    // Smooth Scrub Dragging (commits seek on release so NAS is not spammed during drag)
     let wasPlayingBeforeScrub = false;
 
     function handleScrubStart(clientX) {
@@ -1990,18 +2099,13 @@ function initYouTubeScrubPreview() {
     });
 
     window.addEventListener('mousemove', (e) => {
-        if (isScrubbing) {
-            handleScrubMove(e.clientX);
-        }
+        if (isScrubbing) handleScrubMove(e.clientX);
     });
 
     window.addEventListener('mouseup', () => {
-        if (isScrubbing) {
-            handleScrubEnd();
-        }
+        if (isScrubbing) handleScrubEnd();
     });
 
-    // Touch Support for Mobile / Tablet
     timeline.addEventListener('touchstart', (e) => {
         if (e.touches.length > 0) {
             e.preventDefault();
@@ -2017,9 +2121,11 @@ function initYouTubeScrubPreview() {
     }, { passive: false });
 
     window.addEventListener('touchend', () => {
-        if (isScrubbing) {
-            handleScrubEnd();
-        }
+        if (isScrubbing) handleScrubEnd();
+    });
+
+    window.addEventListener('touchcancel', () => {
+        if (isScrubbing) handleScrubEnd();
     });
 }
 
@@ -2027,7 +2133,7 @@ function initYouTubeScrubPreview() {
 
 function togglePlayPause() {
     if (!video) return;
-    const overlay = document.getElementById('tap-to-play-overlay');
+    const overlay = $id('tap-to-play-overlay');
     if (video.paused || video.ended) {
         if (overlay) overlay.classList.add('hidden');
         video.play().catch(() => {});
@@ -2041,7 +2147,7 @@ function togglePlayPause() {
 function toggleMute() {
     if (!video) return;
     video.muted = !video.muted;
-    const volSlider = document.getElementById('yt-volume-slider');
+    const volSlider = $id('yt-volume-slider');
     if (volSlider) volSlider.value = video.muted ? 0 : video.volume;
     updateVolumeIcon(video.volume, video.muted);
     showPlayerNotice(video.muted ? '🔇 ปิดเสียง' : `🔊 เสียง ${Math.round(video.volume * 100)}%`);
@@ -2049,13 +2155,15 @@ function toggleMute() {
 
 function setPlayerVolume(val) {
     if (!video) return;
-    video.volume = Math.max(0, Math.min(1, parseFloat(val)));
+    const parsed = parseFloat(val);
+    if (isNaN(parsed)) return;
+    video.volume = Math.max(0, Math.min(1, parsed));
     video.muted = (video.volume <= 0);
     updateVolumeIcon(video.volume, video.muted);
 }
 
 function updateVolumeIcon(vol, isMuted) {
-    const iconVol = document.getElementById('yt-icon-volume');
+    const iconVol = $id('yt-icon-volume');
     if (!iconVol) return;
     if (isMuted || vol <= 0) {
         iconVol.innerHTML = `
@@ -2077,7 +2185,7 @@ function updateVolumeIcon(vol, isMuted) {
 }
 
 function toggleFullscreen() {
-    const stage = document.getElementById('player-frame');
+    const stage = $id('player-frame');
     if (!stage) return;
     if (!document.fullscreenElement && !document.webkitFullscreenElement) {
         if (stage.requestFullscreen) {
@@ -2101,38 +2209,26 @@ function toggleFullscreen() {
 let proDeckExpanded = false;
 
 function toggleProDeck(forceState = null) {
-    const body = document.getElementById('player-control-deck-body');
+    const body = $id('player-control-deck-body');
     const container = body ? body.closest('.player-deck-container') : null;
-    const label = document.getElementById('deck-toggle-text');
-    const chevron = document.getElementById('deck-toggle-chevron');
+    const label = $id('deck-toggle-text');
+    const chevron = $id('deck-toggle-chevron');
 
-    if (forceState === true) {
-        proDeckExpanded = true;
-    } else if (forceState === false) {
-        proDeckExpanded = false;
-    } else {
-        proDeckExpanded = !proDeckExpanded;
-    }
+    if (forceState === true) proDeckExpanded = true;
+    else if (forceState === false) proDeckExpanded = false;
+    else proDeckExpanded = !proDeckExpanded;
 
-    if (body) {
-        body.style.display = proDeckExpanded ? 'flex' : 'none';
-    }
-    if (container) {
-        container.classList.toggle('is-expanded', proDeckExpanded);
-    }
-    if (chevron) {
-        chevron.style.transform = proDeckExpanded ? 'rotate(180deg)' : 'rotate(0deg)';
-    }
-    if (label) {
-        label.innerText = proDeckExpanded ? 'ย่อเก็บ' : 'เปิดเครื่องมือ';
-    }
+    if (body) body.style.display = proDeckExpanded ? 'flex' : 'none';
+    if (container) container.classList.toggle('is-expanded', proDeckExpanded);
+    if (chevron) chevron.style.transform = proDeckExpanded ? 'rotate(180deg)' : 'rotate(0deg)';
+    if (label) label.innerText = proDeckExpanded ? 'ย่อเก็บ' : 'เปิดเครื่องมือ';
 }
 
 function updateProDeckSummary() {
-    const summaryEl = document.getElementById('deck-live-summary');
+    const summaryEl = $id('deck-live-summary');
     if (!summaryEl) return;
-    const speedEl = document.getElementById('speed-select');
-    const boostEl = document.getElementById('boost-select');
+    const speedEl = $id('speed-select');
+    const boostEl = $id('boost-select');
 
     const speed = speedEl ? speedEl.value : '1';
     const boost = boostEl ? boostEl.value : '1';
@@ -2153,9 +2249,9 @@ let currentVariantsList = [];
 
 function renderVariants(variants) {
     currentVariantsList = variants || [];
-    const container = document.getElementById('movie-variants-bar');
-    const listEl = document.getElementById('variants-list');
-    const countNum = document.getElementById('variants-count-num');
+    const container = $id('movie-variants-bar');
+    const listEl = $id('variants-list');
+    const countNum = $id('variants-count-num');
     if (!container || !listEl) return;
 
     if (!variants || variants.length <= 1) {
@@ -2166,13 +2262,13 @@ function renderVariants(variants) {
     container.style.display = 'flex';
     if (countNum) countNum.innerText = variants.length;
 
-    listEl.innerHTML = variants.map(v => {
-        const isCurrent = (v.id === movieId || v.is_current);
+    listEl.innerHTML = variants.map((v) => {
+        const isCurrent = (String(v.id) === String(movieId) || v.is_current);
         return `
-            <button class="variant-pill-btn ${isCurrent ? 'active' : ''}" 
+            <button type="button" class="variant-pill-btn ${isCurrent ? 'active' : ''}"
                     data-variant-id="${escapeHtml(v.id)}"
                     data-variant-part="${escapeHtml(v.part || '')}"
-                    onclick="switchMovieVariant('${escapeHtml(v.id)}')">
+                    onclick="switchMovieVariant('${escapeJs(v.id)}')">
                 ${isCurrent ? '<span class="variant-pill-check">✓</span>' : ''}
                 <span class="variant-pill-name">${escapeHtml(v.label)}</span>
             </button>
@@ -2182,11 +2278,12 @@ function renderVariants(variants) {
 
 function getActiveVariantsList() {
     if (currentVariantsList.length === 0) {
-        document.querySelectorAll('.variant-pill-btn').forEach(p => {
+        document.querySelectorAll('.variant-pill-btn').forEach((p) => {
+            const nameEl = p.querySelector('.variant-pill-name');
             currentVariantsList.push({
                 id: p.getAttribute('data-variant-id'),
                 part: p.getAttribute('data-variant-part') || '',
-                label: p.querySelector('.variant-pill-name') ? p.querySelector('.variant-pill-name').innerText : '',
+                label: nameEl ? nameEl.innerText : '',
                 is_current: p.classList.contains('active')
             });
         });
@@ -2195,19 +2292,24 @@ function getActiveVariantsList() {
 }
 
 async function switchMovieVariant(newMovieId) {
-    if (!newMovieId || newMovieId === movieId) return;
+    if (!newMovieId || String(newMovieId) === String(movieId)) return;
 
     const list = getActiveVariantsList();
-    const oldVariant = list.find(v => v.id === movieId);
-    const newVariant = list.find(v => v.id === newMovieId);
-    const isDifferentPart = (oldVariant && newVariant && oldVariant.part && newVariant.part && oldVariant.part !== newVariant.part);
+    const oldVariant = list.find((v) => String(v.id) === String(movieId));
+    const newVariant = list.find((v) => String(v.id) === String(newMovieId));
+    const isDifferentPart = Boolean(oldVariant && newVariant && oldVariant.part && newVariant.part && oldVariant.part !== newVariant.part);
 
-    const currentTime = isDifferentPart ? 0 : (video ? (video.currentTime || 0) : 0);
+    const currentTime = isDifferentPart ? 0 : getEffectiveCurrentTime();
     const wasPlaying = video ? !video.paused : false;
 
     movieId = newMovieId;
+    lastSavedProgressTime = -1;
+    previewFrameCache.clear();
+    pendingPreviewBucket = null;
+
     if (activePreloadAbort) {
         try { activePreloadAbort.abort(); } catch (e) {}
+        activePreloadAbort = null;
     }
     preloadedBuckets.clear();
     preloadedTimeRanges = [];
@@ -2215,15 +2317,15 @@ async function switchMovieVariant(newMovieId) {
     lastPreloadOffset = -1;
     nextPreloadByte = -1;
     isPreloading = false;
+
     if (video) {
         video.dataset.movieId = newMovieId;
     }
     renderBufferedBar();
-    window.history.replaceState({ movieId: newMovieId }, '', `/player/${newMovieId}`);
+    window.history.replaceState({ movieId: newMovieId }, '', `/player/${encodeURIComponent(newMovieId)}`);
 
-    // Update active pill styling immediately
-    document.querySelectorAll('.variant-pill-btn').forEach(btn => {
-        const isThis = btn.getAttribute('data-variant-id') === newMovieId;
+    document.querySelectorAll('.variant-pill-btn').forEach((btn) => {
+        const isThis = btn.getAttribute('data-variant-id') === String(newMovieId);
         btn.classList.toggle('active', isThis);
         const check = btn.querySelector('.variant-pill-check');
         if (check) check.remove();
@@ -2232,38 +2334,54 @@ async function switchMovieVariant(newMovieId) {
         }
     });
 
+    if (variantAbortController) variantAbortController.abort();
+    const controller = new AbortController();
+    variantAbortController = controller;
+
     try {
-        const res = await fetch(`/api/movie/${newMovieId}`);
+        const res = await fetch(`/api/movie/${encodeURIComponent(newMovieId)}`, { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (controller.signal.aborted) return;
+
         if (data.movie) {
             const m = data.movie;
-            document.title = `เล่น: ${m.code || ''} ${m.title || ''} - Japan AV Cinema`;
+            document.title = `${m.code || m.title || ''} — JAV Studio Player`;
             const titleEl = document.querySelector('.player-movie-title');
-            if (titleEl) titleEl.innerText = m.title;
+            if (titleEl) titleEl.innerText = m.title || '';
 
             const dlLink = document.querySelector('a[href^="/download/"]');
-            if (dlLink) dlLink.href = `/download/${newMovieId}`;
+            if (dlLink) dlLink.href = `/download/${encodeURIComponent(newMovieId)}`;
 
             if (video) {
-                video.poster = `/poster/${newMovieId}`;
+                video.poster = `/poster/${encodeURIComponent(newMovieId)}`;
                 video.dataset.extension = m.extension || '';
                 video.dataset.duration = m.duration_sec || 0;
+                video.dataset.title = m.title || '';
+                video.dataset.code = m.code || '';
+                video.dataset.actress = m.actress || '';
+                video.dataset.studio = m.studio || '';
             }
 
-            // Update Save & Favorite UI states for new movie
-            const saveBtn = document.getElementById('save-btn-player');
-            const saveLbl = document.getElementById('save-btn-label');
-            const ytBookmark = document.getElementById('yt-btn-bookmark');
-            const favBtn = document.getElementById('fav-btn-player');
+            setText('meta-studio', m.studio || '-');
+            setText('meta-date', m.release_date || '-');
+            setText('meta-director', m.director || '-');
+            setText('meta-series', m.series || '-');
+            setText('meta-desc', m.description || 'ยังไม่มีข้อมูลเรื่องย่อ (กด "ดึงข้อมูลจากเน็ต" เพื่อค้นหาอัตโนมัติจากฐานข้อมูล JAV)');
+
+            const saveBtn = $id('save-btn-player');
+            const saveLbl = $id('save-btn-label');
+            const ytBookmark = $id('yt-btn-bookmark');
+            const favBtn = $id('fav-btn-player');
 
             if (saveBtn) {
-                saveBtn.classList.toggle('btn-primary', !!m.is_saved);
+                saveBtn.classList.toggle('btn-primary', Boolean(m.is_saved));
                 const svg = saveBtn.querySelector('svg');
                 if (svg) svg.setAttribute('fill', m.is_saved ? 'currentColor' : 'none');
             }
             if (saveLbl) saveLbl.innerText = m.is_saved ? 'บันทึกแล้ว' : 'ไว้ดูทีหลัง';
             if (ytBookmark) {
-                ytBookmark.classList.toggle('active', !!m.is_saved);
+                ytBookmark.classList.toggle('active', Boolean(m.is_saved));
                 const ytSvg = ytBookmark.querySelector('svg');
                 if (ytSvg) {
                     ytSvg.setAttribute('fill', m.is_saved ? '#f59e0b' : 'none');
@@ -2271,30 +2389,27 @@ async function switchMovieVariant(newMovieId) {
                 }
             }
             if (favBtn) {
-                favBtn.classList.toggle('btn-primary', !!m.is_favorite);
+                favBtn.classList.toggle('btn-primary', Boolean(m.is_favorite));
                 const favSvg = favBtn.querySelector('svg');
                 if (favSvg) favSvg.setAttribute('fill', m.is_favorite ? 'currentColor' : 'none');
             }
 
-            if (data.variants) {
-                renderVariants(data.variants);
-            }
+            if (data.markers) renderMarkers(data.markers);
+            if (data.variants) renderVariants(data.variants);
         }
     } catch (e) {
-        console.error("Error updating variant details:", e);
+        if (e && e.name === 'AbortError') return;
+        console.error('Error updating variant details:', e);
     }
 
-    // Reset A-B loop & subtitle track/offset for new variant
-    if (typeof clearLoop === 'function') clearLoop();
+    clearLoop(true);
     subtitleOffsetSec = 0;
-    const subOffsetBadge = document.getElementById('sub-offset-badge');
-    if (subOffsetBadge) subOffsetBadge.innerText = '0.0s';
-    const subTrackEl = document.getElementById('subtitle-track');
+    setText('sub-offset-badge', '0.0s');
+    const subTrackEl = $id('subtitle-track');
     if (subTrackEl) {
-        subTrackEl.src = `/subtitle/${newMovieId}`;
+        subTrackEl.src = `/subtitle/${encodeURIComponent(newMovieId)}`;
     }
 
-    // Switch video stream to new file, preserving playback position if same movie
     initVideoStream(currentTime, wasPlaying);
     initMediaSession();
 
@@ -2304,14 +2419,16 @@ async function switchMovieVariant(newMovieId) {
 
 // ==================== STAR RATING & PRIVATE NOTES ====================
 
-async function setUserRating(movieId, ratingVal) {
-    const starBox = document.getElementById('star-rating-widget');
-    const label = document.getElementById('rating-label-text');
-    const hint = document.getElementById('rating-status-hint');
+async function setUserRating(mId, ratingVal) {
+    const targetId = movieId || mId;
+    if (!targetId) return;
+    const starBox = $id('star-rating-widget');
+    const label = $id('rating-label-text');
+    const hint = $id('rating-status-hint');
 
     if (starBox) {
-        starBox.querySelectorAll('.star-item').forEach(st => {
-            const val = parseInt(st.dataset.value);
+        starBox.querySelectorAll('.star-item').forEach((st) => {
+            const val = parseInt(st.dataset.value, 10);
             st.classList.toggle('active', val <= ratingVal);
         });
     }
@@ -2319,7 +2436,7 @@ async function setUserRating(movieId, ratingVal) {
     if (hint) hint.innerText = 'กำลังบันทึกคะแนน...';
 
     try {
-        const res = await fetch(`/api/movie/${movieId}/user-rating-note`, {
+        const res = await fetch(`/api/movie/${encodeURIComponent(targetId)}/user-rating-note`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ rating: ratingVal })
@@ -2334,19 +2451,20 @@ async function setUserRating(movieId, ratingVal) {
     }
 }
 
-async function clearUserRating(movieId) {
-    setUserRating(movieId, 0);
+async function clearUserRating(mId) {
+    return setUserRating(mId, 0);
 }
 
-async function saveUserNote(movieId) {
-    const noteEl = document.getElementById('user-private-notes');
-    const hint = document.getElementById('rating-status-hint');
-    if (!noteEl) return;
+async function saveUserNote(mId) {
+    const targetId = movieId || mId;
+    const noteEl = $id('user-private-notes');
+    const hint = $id('rating-status-hint');
+    if (!noteEl || !targetId) return;
     const noteVal = noteEl.value.trim();
 
     if (hint) hint.innerText = 'กำลังบันทึกโน้ต...';
     try {
-        const res = await fetch(`/api/movie/${movieId}/user-rating-note`, {
+        const res = await fetch(`/api/movie/${encodeURIComponent(targetId)}/user-rating-note`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ notes: noteVal })
@@ -2364,21 +2482,21 @@ async function saveUserNote(movieId) {
 // ==================== HOTKEYS GUIDE MODAL ====================
 
 function openHotkeysModal() {
-    const m = document.getElementById('hotkeys-modal');
+    const m = $id('hotkeys-modal');
     if (m) m.classList.add('is-active');
 }
 
 function closeHotkeysModal() {
-    const m = document.getElementById('hotkeys-modal');
+    const m = $id('hotkeys-modal');
     if (m) m.classList.remove('is-active');
 }
 
 function closeHotkeysModalOnBackdrop(e) {
-    if (e.target.id === 'hotkeys-modal') closeHotkeysModal();
+    if (e && e.target && e.target.id === 'hotkeys-modal') closeHotkeysModal();
 }
 
 function toggleHotkeysModal() {
-    const m = document.getElementById('hotkeys-modal');
+    const m = $id('hotkeys-modal');
     if (m) {
         if (m.classList.contains('is-active')) closeHotkeysModal();
         else openHotkeysModal();
@@ -2388,29 +2506,31 @@ function toggleHotkeysModal() {
 // ==================== PLAYER PLAYLIST PICKER MODAL ====================
 
 function openPlayerPlaylistModal(mId) {
-    const m = document.getElementById('player-playlist-modal');
+    const m = $id('player-playlist-modal');
     if (m) {
         m.classList.add('is-active');
-        loadPlayerPlaylists(mId || movieId);
+        loadPlayerPlaylists(movieId || mId);
     }
 }
 
 function closePlayerPlaylistModal() {
-    const m = document.getElementById('player-playlist-modal');
+    const m = $id('player-playlist-modal');
     if (m) m.classList.remove('is-active');
 }
 
 function closePlayerPlaylistModalOnBackdrop(e) {
-    if (e.target.id === 'player-playlist-modal') closePlayerPlaylistModal();
+    if (e && e.target && e.target.id === 'player-playlist-modal') closePlayerPlaylistModal();
 }
 
 async function loadPlayerPlaylists(mId) {
-    const container = document.getElementById('player-playlists-list');
-    if (!container) return;
+    const targetId = movieId || mId;
+    const container = $id('player-playlists-list');
+    if (!container || !targetId) return;
     container.innerHTML = '<div style="text-align:center; padding:20px;"><span class="spinner"></span></div>';
 
     try {
-        const res = await fetch(`/api/movie/${mId}/playlists`);
+        const res = await fetch(`/api/movie/${encodeURIComponent(targetId)}/playlists`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         const playlists = data.playlists || [];
 
@@ -2419,13 +2539,13 @@ async function loadPlayerPlaylists(mId) {
             return;
         }
 
-        container.innerHTML = playlists.map(p => `
+        container.innerHTML = playlists.map((p) => `
             <div style="display:flex; align-items:center; justify-content:space-between; padding:8px 10px; border-bottom:1px solid var(--border-subtle); gap:10px;">
                 <div style="min-width:0;">
                     <div style="font-weight:600; font-size:13px; color:#fff;">${escapeHtml(p.title)}</div>
-                    <div style="font-size:11px; color:var(--text-muted);">${p.total_movies} เรื่อง</div>
+                    <div style="font-size:11px; color:var(--text-muted);">${Number(p.total_movies) || 0} เรื่อง</div>
                 </div>
-                <button class="btn btn-sm ${p.has_movie ? 'btn-primary' : ''}" onclick="toggleMovieInPlaylist('${p.id}', '${mId}', this)" style="font-size:11.5px; padding:3px 10px;">
+                <button type="button" class="btn btn-sm ${p.has_movie ? 'btn-primary' : ''}" onclick="toggleMovieInPlaylist('${escapeJs(p.id)}', '${escapeJs(targetId)}', this)" style="font-size:11.5px; padding:3px 10px;">
                     ${p.has_movie ? '✓ อยู่ในนี้' : '+ เพิ่ม'}
                 </button>
             </div>
@@ -2436,15 +2556,16 @@ async function loadPlayerPlaylists(mId) {
 }
 
 async function toggleMovieInPlaylist(pid, mId, btn) {
+    const targetId = movieId || mId;
+    if (!btn || !targetId) return;
     btn.disabled = true;
     try {
-        const res = await fetch(`/api/playlists/${pid}/toggle-movie`, {
+        const res = await fetch(`/api/playlists/${encodeURIComponent(pid)}/toggle-movie`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ movie_id: mId })
+            body: JSON.stringify({ movie_id: targetId })
         });
         const data = await res.json();
-        btn.disabled = false;
         if (data.success) {
             if (data.is_in_playlist) {
                 btn.classList.add('btn-primary');
@@ -2457,14 +2578,16 @@ async function toggleMovieInPlaylist(pid, mId, btn) {
             }
         }
     } catch (e) {
+    } finally {
         btn.disabled = false;
     }
 }
 
 async function createNewPlaylistFromPlayer(mId) {
-    const input = document.getElementById('new-playlist-title-input');
+    const targetId = movieId || mId;
+    const input = $id('new-playlist-title-input');
     if (!input || !input.value.trim()) {
-        alert('กรุณากรอกชื่อเพลย์ลิสต์');
+        showPlayerNotice('กรุณากรอกชื่อเพลย์ลิสต์');
         return;
     }
     const title = input.value.trim();
@@ -2472,35 +2595,37 @@ async function createNewPlaylistFromPlayer(mId) {
         const res = await fetch('/api/playlists', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title: title })
+            body: JSON.stringify({ title })
         });
         const data = await res.json();
         if (data.success && data.playlist) {
             input.value = '';
-            // Auto add current movie into newly created playlist
-            await fetch(`/api/playlists/${data.playlist.id}/toggle-movie`, {
+            await fetch(`/api/playlists/${encodeURIComponent(data.playlist.id)}/toggle-movie`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ movie_id: mId })
+                body: JSON.stringify({ movie_id: targetId })
             });
             showPlayerNotice(`สร้างและเพิ่มลง "${title}" แล้ว`);
-            loadPlayerPlaylists(mId);
+            loadPlayerPlaylists(targetId);
+        } else {
+            showPlayerNotice(data.error || 'ไม่สามารถสร้างเพลย์ลิสต์ได้');
         }
     } catch (e) {
-        alert('เกิดข้อผิดพลาดในการสร้างเพลย์ลิสต์');
+        showPlayerNotice('เกิดข้อผิดพลาดในการสร้างเพลย์ลิสต์');
     }
 }
 
 // ==================== MOBILE VERTICAL SWIPE (BRIGHTNESS / VOLUME) ====================
-(function initMobileSwipeGestures() {
-    const stage = document.getElementById('yt-player-container') || document.querySelector('.video-stage');
-    const video = document.getElementById('main-player');
-    const hud = document.getElementById('yt-swipe-hud');
+
+function initMobileSwipeGestures() {
+    const stage = $id('player-frame') || document.querySelector('.video-stage');
+    const hud = $id('yt-swipe-hud');
     if (!stage || !video || !hud) return;
 
     let startX = 0;
     let startY = 0;
     let activeSide = null; // 'left' | 'right'
+    let swipeLocked = false;
     let startVal = 1;
     let currentBrightness = 1;
     let hudTimer = null;
@@ -2515,21 +2640,34 @@ async function createNewPlaylistFromPlayer(mId) {
     }
 
     stage.addEventListener('touchstart', (e) => {
-        if (!e.touches || e.touches.length !== 1) return;
-        if (e.target && e.target.closest('.yt-controls-overlay')) return;
+        if (!e.touches || e.touches.length !== 1 || isScrubbing) return;
+        if (e.target && e.target.closest('.yt-controls-overlay, #tap-to-play-overlay, #autoplay-countdown-overlay')) {
+            activeSide = null;
+            return;
+        }
         const rect = stage.getBoundingClientRect();
         startX = e.touches[0].clientX;
         startY = e.touches[0].clientY;
+        swipeLocked = false;
         const relX = startX - rect.left;
-        activeSide = relX < rect.width * 0.45 ? 'left' : (relX > rect.width * 0.55 ? 'right' : null);
+        activeSide = relX < rect.width * 0.42 ? 'left' : (relX > rect.width * 0.58 ? 'right' : null);
         startVal = activeSide === 'left' ? currentBrightness : (video.muted ? 0 : video.volume);
     }, { passive: true });
 
     stage.addEventListener('touchmove', (e) => {
-        if (!activeSide || !e.touches || e.touches.length !== 1) return;
+        if (!activeSide || !e.touches || e.touches.length !== 1 || isScrubbing) return;
         const dy = startY - e.touches[0].clientY;
         const dx = Math.abs(e.touches[0].clientX - startX);
-        if (Math.abs(dy) < 14 || dx > Math.abs(dy)) return;
+        if (!swipeLocked) {
+            if (Math.abs(dy) < 16) return;
+            if (dx > Math.abs(dy)) {
+                activeSide = null;
+                return;
+            }
+            swipeLocked = true;
+        }
+        e.preventDefault();
+
         const rect = stage.getBoundingClientRect();
         const delta = dy / Math.max(120, rect.height * 0.6);
 
@@ -2541,13 +2679,17 @@ async function createNewPlaylistFromPlayer(mId) {
             const newVol = Math.max(0, Math.min(1, startVal + delta));
             video.muted = newVol === 0;
             video.volume = newVol;
-            const slider = document.getElementById('yt-volume-slider');
+            updateVolumeIcon(video.volume, video.muted);
+            const slider = $id('yt-volume-slider');
             if (slider) slider.value = newVol.toFixed(2);
             showHud(`🔊 เสียง ${Math.round(newVol * 100)}%`);
         }
-    }, { passive: true });
+    }, { passive: false });
 
-    stage.addEventListener('touchend', () => {
+    const resetSwipe = () => {
         activeSide = null;
-    }, { passive: true });
-})();
+        swipeLocked = false;
+    };
+    stage.addEventListener('touchend', resetSwipe, { passive: true });
+    stage.addEventListener('touchcancel', resetSwipe, { passive: true });
+}

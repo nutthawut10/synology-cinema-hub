@@ -30,7 +30,7 @@
             </div>
 
             <div class="header-actions">
-                <a href="{{ synology_url }}" target="_blank" class="nas-badge" title="เปิดหน้าจัดการ Synology DSM">
+                <a href="{{ synology_url }}" target="_blank" rel="noopener noreferrer" class="nas-badge" title="เปิดหน้าจัดการ Synology DSM">
                     <span id="adm-nas-dot" class="status-indicator"></span>
                     <span class="nas-host-label">Synology DSM ({{ nas_cfg.nas_host }}:{{ nas_cfg.nas_port }})</span>
                     <span class="show-on-mobile-inline" style="font-family:'JetBrains Mono',monospace; font-size:11px;">DSM</span>
@@ -52,46 +52,46 @@
                 <p style="font-size:13px; color:var(--text-secondary); margin-top:2px;">จัดการฐานข้อมูลภาพยนตร์ สำรวจไฟล์บน Synology NAS และตั้งค่าการเชื่อมต่อสำหรับย้ายเซิร์ฟเวอร์</p>
             </div>
             <div style="display:flex; gap:8px;">
-                <button id="adm-btn-scan" class="btn btn-primary" onclick="adminTriggerScan()">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>
+                <button type="button" id="adm-btn-scan" class="btn btn-primary" onclick="adminTriggerScan()">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/></svg>
                     <span>สแกนไฟล์จาก NAS</span>
                 </button>
             </div>
         </div>
 
         <!-- Admin Navigation Tabs -->
-        <div class="admin-tabs">
-            <button class="admin-tab active" data-tab="tab-overview" onclick="switchAdminTab('tab-overview', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
-                <span>ภาพรวม & สถานะ NAS</span>
+        <div class="admin-tabs" role="tablist" aria-label="แท็บจัดการแอดมิน">
+            <button type="button" role="tab" class="admin-tab active" data-tab="tab-overview" onclick="switchAdminTab('tab-overview', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+                <span>ภาพรวม &amp; สถานะ NAS</span>
             </button>
-            <button class="admin-tab" data-tab="tab-movies" onclick="switchAdminTab('tab-movies', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect><line x1="7" y1="2" x2="7" y2="22"></line><line x1="17" y1="2" x2="17" y2="22"></line><line x1="2" y1="12" x2="22" y2="12"></line></svg>
+            <button type="button" role="tab" class="admin-tab" data-tab="tab-movies" onclick="switchAdminTab('tab-movies', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect><line x1="7" y1="2" x2="7" y2="22"></line><line x1="17" y1="2" x2="17" y2="22"></line><line x1="2" y1="12" x2="22" y2="12"></line></svg>
                 <span>จัดการไฟล์ภาพยนตร์</span>
             </button>
-            <button class="admin-tab" data-tab="tab-explorer" onclick="switchAdminTab('tab-explorer', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+            <button type="button" role="tab" class="admin-tab" data-tab="tab-explorer" onclick="switchAdminTab('tab-explorer', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
                 <span>สำรวจโฟลเดอร์บน NAS</span>
             </button>
-            <button class="admin-tab" data-tab="tab-nas-config" onclick="switchAdminTab('tab-nas-config', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
+            <button type="button" role="tab" class="admin-tab" data-tab="tab-nas-config" onclick="switchAdminTab('tab-nas-config', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect><rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect><line x1="6" y1="6" x2="6.01" y2="6"></line><line x1="6" y1="18" x2="6.01" y2="18"></line></svg>
                 <span>ตั้งค่าการเชื่อมต่อ NAS / ย้ายเซิร์ฟเวอร์</span>
             </button>
-            <button class="admin-tab" data-tab="tab-actresses" onclick="switchAdminTab('tab-actresses', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle></svg>
+            <button type="button" role="tab" class="admin-tab" data-tab="tab-actresses" onclick="switchAdminTab('tab-actresses', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle></svg>
                 <span>จัดการรายชื่อนางเอก</span>
             </button>
-            <button class="admin-tab" data-tab="tab-metadata" onclick="switchAdminTab('tab-metadata', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
-                <span>ดึงเรื่องย่อ & ข้อมูล JAV (Auto-Fetch)</span>
+            <button type="button" role="tab" class="admin-tab" data-tab="tab-metadata" onclick="switchAdminTab('tab-metadata', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+                <span>ดึงเรื่องย่อ &amp; ข้อมูล JAV (Auto-Fetch)</span>
             </button>
-            <button class="admin-tab" data-tab="tab-health" onclick="switchAdminTab('tab-health', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
-                <span>ตรวจไฟล์ซ้ำ & ไฟล์เสีย (Health Audit)</span>
+            <button type="button" role="tab" class="admin-tab" data-tab="tab-health" onclick="switchAdminTab('tab-health', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
+                <span>ตรวจไฟล์ซ้ำ &amp; ไฟล์เสีย (Health Audit)</span>
             </button>
-            <button class="admin-tab" data-tab="tab-users" onclick="switchAdminTab('tab-users', this)">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
-                <span>ผู้ใช้ & ความปลอดภัย</span>
+            <button type="button" role="tab" class="admin-tab" data-tab="tab-users" onclick="switchAdminTab('tab-users', this)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg>
+                <span>ผู้ใช้ &amp; ความปลอดภัย</span>
             </button>
         </div>
 
@@ -107,7 +107,7 @@
                     <div style="display:flex; flex-direction:column; gap:10px; font-size:13px;">
                         <div style="display:flex; justify-content:space-between;">
                             <span style="color:var(--text-secondary);">DSM Endpoint:</span>
-                            <a id="ov-nas-url" href="{{ synology_url }}" target="_blank" style="color:var(--info); font-family:'JetBrains Mono',monospace;">{{ synology_url }}</a>
+                            <a id="ov-nas-url" href="{{ synology_url }}" target="_blank" rel="noopener noreferrer" style="color:var(--info); font-family:'JetBrains Mono',monospace;">{{ synology_url }}</a>
                         </div>
                         <div style="display:flex; justify-content:space-between;">
                             <span style="color:var(--text-secondary);">สถานะ HTTP / WebAPI:</span>
@@ -167,7 +167,7 @@
                             <div style="font-weight:600; font-size:13.5px;">สแกนและอัปเดตคลังภาพยนตร์</div>
                             <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">ค้นหาไฟล์หนังใหม่ ปกหนัง และซับไทยที่เพิ่งเพิ่มลงใน Synology NAS</div>
                         </div>
-                        <button class="btn btn-sm btn-primary" onclick="adminTriggerScan()">เริ่มสแกนทันที</button>
+                        <button type="button" class="btn btn-sm btn-primary" onclick="adminTriggerScan()">เริ่มสแกนทันที</button>
                     </div>
 
                     <div style="background:var(--bg-body); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:14px; display:flex; flex-direction:column; justify-content:space-between; gap:10px;">
@@ -175,7 +175,7 @@
                             <div style="font-weight:600; font-size:13.5px;">ล้างรายการที่ไม่มีไฟล์อยู่จริง</div>
                             <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">ตรวจสอบและลบข้อมูลในฐานข้อมูลที่ไฟล์วิดีโอบน NAS ถูกลบหรือย้ายไปแล้ว</div>
                         </div>
-                        <button class="btn btn-sm" onclick="runMaintenance('clean_orphans')">ตรวจสอบและล้างรายการ</button>
+                        <button type="button" class="btn btn-sm" onclick="runMaintenance('clean_orphans')">ตรวจสอบและล้างรายการ</button>
                     </div>
 
                     <div style="background:var(--bg-body); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:14px; display:flex; flex-direction:column; justify-content:space-between; gap:10px;">
@@ -183,7 +183,7 @@
                             <div style="font-weight:600; font-size:13.5px;">ล้างแคชรูปภาพตัวอย่าง</div>
                             <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">ลบไฟล์ Thumbnail ที่ระบบแคปไว้ชั่วคราวเพื่อให้สร้างใหม่เมื่อเปิดดู</div>
                         </div>
-                        <button class="btn btn-sm" onclick="runMaintenance('clear_thumb_cache')">ล้างแคชรูปภาพ</button>
+                        <button type="button" class="btn btn-sm" onclick="runMaintenance('clear_thumb_cache')">ล้างแคชรูปภาพ</button>
                     </div>
 
                     <div style="background:var(--bg-body); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:14px; display:flex; flex-direction:column; justify-content:space-between; gap:10px;">
@@ -191,7 +191,7 @@
                             <div style="font-weight:600; font-size:13.5px;">จัดเรียงฐานข้อมูล (Optimize DB)</div>
                             <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">บีบอัดขนาดไฟล์ SQLite และจัดเรียง Index เพื่อความเร็วในการค้นหา</div>
                         </div>
-                        <button class="btn btn-sm" onclick="runMaintenance('optimize_db')">Optimize ฐานข้อมูล</button>
+                        <button type="button" class="btn btn-sm" onclick="runMaintenance('optimize_db')">Optimize ฐานข้อมูล</button>
                     </div>
 
                     <div style="background:var(--bg-body); border:1px solid var(--border-subtle); border-radius:var(--radius-md); padding:14px; display:flex; flex-direction:column; justify-content:space-between; gap:10px;">
@@ -217,10 +217,10 @@
                             </div>
                             <div style="font-size:12px; color:var(--text-muted); margin-top:2px;">ตั้งรหัส PIN 4-8 หลักสำหรับล็อกหน้าแรกและหน้าดูหนังในวง LAN (เว้นว่างเพื่อปิด)</div>
                         </div>
-                        <div style="display:flex; gap:6px; align-items:center;">
-                            <input id="adm-viewer-pin-input" class="form-input" type="password" inputmode="numeric" maxlength="8" placeholder="PIN 4-8 หลัก..." style="height:32px; flex:1; min-width:0;">
-                            <button class="btn btn-sm btn-primary" onclick="saveViewerPin()">บันทึก PIN</button>
-                            <button class="btn btn-sm" onclick="clearViewerPin()" title="ปิดการล็อก PIN">ปิดล็อก</button>
+                        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                            <input id="adm-viewer-pin-input" class="form-input" type="password" inputmode="numeric" maxlength="8" aria-label="รหัส PIN หน้าเว็บ" placeholder="PIN 4-8 หลัก..." style="flex:1; min-width:120px;">
+                            <button type="button" class="btn btn-sm btn-primary" onclick="saveViewerPin()">บันทึก PIN</button>
+                            <button type="button" class="btn btn-sm" onclick="clearViewerPin()" title="ปิดการล็อก PIN">ปิดล็อก</button>
                         </div>
                     </div>
                 </div>
@@ -232,29 +232,29 @@
             <div class="panel-card">
                 <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:16px;">
                     <div style="display:flex; align-items:center; gap:8px; flex:1; min-width:0; flex-wrap:wrap;">
-                        <input id="adm-movie-search" class="form-input" type="text" placeholder="ค้นหารหัส, ชื่อเรื่อง, นางเอก, ชื่อโฟลเดอร์..." style="flex:1; max-width:320px;">
-                        <select id="adm-movie-filter" class="select-control" style="height:38px;" onchange="loadAdminMovies(1)">
+                        <input id="adm-movie-search" class="form-input" type="text" aria-label="ค้นหาภาพยนตร์ในแอดมิน" placeholder="ค้นหารหัส, ชื่อเรื่อง, นางเอก, ชื่อโฟลเดอร์..." style="flex:1; min-width:180px; max-width:340px;">
+                        <select id="adm-movie-filter" class="select-control" aria-label="กรองตามสถานะ" onchange="loadAdminMovies(1)">
                             <option value="">ทุกสถานะ</option>
                             <option value="sub_thai">มีซับไทย</option>
                             <option value="uncensored">ลบเซ็นเซอร์</option>
                         </select>
-                        <select id="adm-movie-sort" class="select-control" style="height:38px;" onchange="loadAdminMovies(1)">
+                        <select id="adm-movie-sort" class="select-control" aria-label="เรียงลำดับภาพยนตร์" onchange="loadAdminMovies(1)">
                             <option value="newest">เรียง: ไฟล์ใหม่สุด</option>
                             <option value="oldest">เรียง: ไฟล์เก่าสุด</option>
                             <option value="code">เรียง: รหัสหนัง (A-Z)</option>
                             <option value="size_desc">เรียง: ขนาดไฟล์ใหญ่สุด</option>
                             <option value="size_asc">เรียง: ขนาดไฟล์เล็กสุด</option>
                         </select>
-                        <button class="btn" onclick="loadAdminMovies(1)">ค้นหา</button>
+                        <button type="button" class="btn" onclick="loadAdminMovies(1)">ค้นหา</button>
                     </div>
 
                     <!-- Batch Actions -->
-                    <div id="batch-bar" style="display:none; align-items:center; gap:8px; background:var(--bg-elevated); padding:6px 12px; border-radius:var(--radius-sm); border:1px solid var(--border-focus);">
+                    <div id="batch-bar" style="display:none; align-items:center; gap:8px; flex-wrap:wrap; background:var(--bg-elevated); padding:8px 12px; border-radius:var(--radius-sm); border:1px solid var(--border-focus);">
                         <span id="batch-count" style="font-size:12px; font-weight:600; color:var(--accent);">เลือก 0 รายการ</span>
-                        <button class="btn btn-sm" onclick="batchPromptActress()">เปลี่ยนนางเอก</button>
-                        <button class="btn btn-sm" onclick="batchSetFlag('set_sub_thai', true)">ตั้งเป็นมีซับไทย</button>
-                        <button class="btn btn-sm" onclick="batchSetFlag('set_uncensored', true)">ตั้งเป็นไร้เซ็นเซอร์</button>
-                        <button class="btn btn-sm" style="color:var(--accent);" onclick="batchDeleteSelected()">ลบรายการที่เลือก</button>
+                        <button type="button" class="btn btn-sm" onclick="batchPromptActress()">เปลี่ยนนางเอก</button>
+                        <button type="button" class="btn btn-sm" onclick="batchSetFlag('set_sub_thai', true)">ตั้งเป็นมีซับไทย</button>
+                        <button type="button" class="btn btn-sm" onclick="batchSetFlag('set_uncensored', true)">ตั้งเป็นไร้เซ็นเซอร์</button>
+                        <button type="button" class="btn btn-sm" style="color:var(--accent);" onclick="batchDeleteSelected()">ลบรายการที่เลือก</button>
                     </div>
                 </div>
 
@@ -262,7 +262,7 @@
                     <table class="data-table">
                         <thead>
                             <tr>
-                                <th style="width:36px;"><input type="checkbox" id="adm-check-all" onchange="toggleSelectAllMovies(this.checked)"></th>
+                                <th style="width:36px;"><input type="checkbox" id="adm-check-all" aria-label="เลือกภาพยนตร์ทั้งหมด" onchange="toggleSelectAllMovies(this.checked)"></th>
                                 <th style="width:80px;">ปก</th>
                                 <th>รหัส / ชื่อเรื่อง</th>
                                 <th>นางเอก</th>
@@ -285,11 +285,11 @@
             <div class="panel-card">
                 <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
                     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                        <button class="btn btn-sm" onclick="browseNasPath('')">
-                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+                        <button type="button" class="btn btn-sm" onclick="browseNasPath('')">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
                             <span>Root</span>
                         </button>
-                        <button class="btn btn-sm" onclick="browseNasUp()">⬆ ขึ้น 1 ระดับ</button>
+                        <button type="button" class="btn btn-sm" onclick="browseNasUp()">⬆ ขึ้น 1 ระดับ</button>
                         <span id="nas-current-path" style="font-family:'JetBrains Mono',monospace; font-size:12.5px; color:var(--text-secondary); padding-left:6px;">/</span>
                     </div>
                     <span id="nas-browse-mode" class="tag tag-quality">SMB Direct</span>
@@ -332,14 +332,14 @@
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">โปรโตคอล (Protocol) & IP Address ของ Synology NAS</label>
-                        <div style="display:flex; gap:8px;">
-                            <select id="cfg-nas-protocol" class="form-input" style="width:110px;">
+                        <label class="form-label" for="cfg-nas-host">โปรโตคอล (Protocol) &amp; IP Address ของ Synology NAS</label>
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <select id="cfg-nas-protocol" class="form-input" aria-label="โปรโตคอล" style="width:96px; flex-shrink:0;">
                                 <option value="http">HTTP</option>
                                 <option value="https">HTTPS</option>
                             </select>
-                            <input id="cfg-nas-host" class="form-input" type="text" placeholder="192.168.0.19" style="flex:1;">
-                            <input id="cfg-nas-port" class="form-input" type="number" placeholder="5000" style="width:100px;">
+                            <input id="cfg-nas-host" class="form-input" type="text" placeholder="192.168.0.19" style="flex:1; min-width:140px;">
+                            <input id="cfg-nas-port" class="form-input" type="number" aria-label="พอร์ต" placeholder="5000" style="width:96px; flex-shrink:0;">
                         </div>
                     </div>
 
@@ -366,15 +366,15 @@
                     <div class="form-group" style="grid-column: 1 / -1;">
                         <label class="form-label">Shared Folder Path บน Synology File Station (สำหรับ WebAPI)</label>
                         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                            <input id="cfg-nas-share-path" class="form-input" type="text" placeholder="/Share File/Bittorrent/Movie/Japan" style="flex:1;">
-                            <button class="btn" onclick="testSynologyWebApi()">ทดสอบล็อกอิน WebAPI & ดึงรายชื่อ Share Folder</button>
+                            <input id="cfg-nas-share-path" class="form-input" type="text" placeholder="/Share File/Bittorrent/Movie/Japan" style="flex:1; min-width:180px;">
+                            <button type="button" class="btn" onclick="testSynologyWebApi()">ทดสอบล็อกอิน WebAPI &amp; ดึงรายชื่อ Share Folder</button>
                         </div>
                         <div id="webapi-test-result" style="margin-top:8px; font-size:12.5px; display:none;"></div>
                     </div>
                 </div>
 
                 <div style="display:flex; justify-content:flex-end; gap:10px; border-top:1px solid var(--border-subtle); padding-top:16px;">
-                    <button class="btn btn-primary" onclick="saveNasConfiguration()">บันทึกการตั้งค่าการเชื่อมต่อ NAS</button>
+                    <button type="button" class="btn btn-primary" onclick="saveNasConfiguration()">บันทึกการตั้งค่าการเชื่อมต่อ NAS</button>
                 </div>
             </div>
 
@@ -428,11 +428,11 @@
                 </div>
 
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-top:1px solid var(--border-subtle); padding-top:16px;">
-                    <button class="btn" onclick="triggerImmediateAutoScan()" id="btn-autoscan-now">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                    <button type="button" class="btn" onclick="triggerImmediateAutoScan()" id="btn-autoscan-now">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                         <span>ทดสอบสแกนทันที (Scan Now)</span>
                     </button>
-                    <button class="btn btn-primary" onclick="saveAutoScanConfig()">
+                    <button type="button" class="btn btn-primary" onclick="saveAutoScanConfig()">
                         <span>บันทึกการตั้งค่าสแกนอัตโนมัติ</span>
                     </button>
                 </div>
@@ -512,12 +512,12 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
 
                 <!-- Controls -->
                 <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-bottom:20px; padding:12px; background:var(--bg-body); border-radius:var(--radius-sm); border:1px solid var(--border-subtle);">
-                    <button id="btn-batch-fetch" class="btn btn-primary" onclick="startBatchMetadataFetch()">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                    <button type="button" id="btn-batch-fetch" class="btn btn-primary" onclick="startBatchMetadataFetch()">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                         <span>เริ่มค้นหาและดึงข้อมูลอัตโนมัติทั้งหมด (Batch Fetch)</span>
                     </button>
-                    <button id="btn-stop-meta-fetch" class="btn" onclick="stopBatchMetadataFetch()" style="display:none; color:var(--accent);">
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="6" width="12" height="12"></rect></svg>
+                    <button type="button" id="btn-stop-meta-fetch" class="btn" onclick="stopBatchMetadataFetch()" style="display:none; color:var(--accent);">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="6" width="12" height="12"></rect></svg>
                         <span>หยุดชั่วคราว (Stop)</span>
                     </button>
                 </div>
@@ -538,7 +538,7 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
                         <span>🩺</span>
                         <span>ตรวจสุขภาพไฟล์ & ไฟล์ซ้ำบน NAS (Health Audit)</span>
                     </div>
-                    <button class="btn btn-sm btn-primary" onclick="runHealthAudit()">
+                    <button type="button" class="btn btn-sm btn-primary" onclick="runHealthAudit()">
                         <span>🔍 เริ่มตรวจสอบเดี๋ยวนี้</span>
                     </button>
                 </div>
@@ -566,7 +566,7 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
 
                 <div id="health-audit-results" style="display:none;">
                     <h4 style="font-size:14px; margin-bottom:8px; color:#fff;">📋 รายการรหัสภาพยนตร์ที่มีไฟล์ซ้ำกัน (Duplicate JAV Codes)</h4>
-                    <div style="overflow-x:auto; margin-bottom:20px;">
+                    <div class="table-responsive" style="margin-bottom:20px;">
                         <table class="data-table" style="width:100%;">
                             <thead>
                                 <tr>
@@ -583,7 +583,7 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
                     </div>
 
                     <h4 style="font-size:14px; margin-bottom:8px; color:#fff;">⚠️ รายการไฟล์ขนาด 0 หรือผิดปกติ (Zero/Corrupt Files)</h4>
-                    <div style="overflow-x:auto;">
+                    <div class="table-responsive">
                         <table class="data-table" style="width:100%;">
                             <thead>
                                 <tr>
@@ -607,10 +607,10 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
             <div class="panel-card" style="margin-bottom:20px;">
                 <div class="panel-title">
                     <span>จัดการบัญชีผู้ใช้ &amp; สิทธิ์การใช้งาน (Users &amp; Roles)</span>
-                    <button class="btn btn-sm" onclick="loadAdminUsers()">รีเฟรช</button>
+                    <button type="button" class="btn btn-sm" onclick="loadAdminUsers()">รีเฟรช</button>
                 </div>
                 <div class="table-responsive">
-                    <table class="admin-table">
+                    <table class="data-table admin-table">
                         <thead>
                             <tr>
                                 <th>ID</th>
@@ -633,10 +633,10 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
             <div class="panel-card">
                 <div class="panel-title">
                     <span>บันทึกเหตุการณ์ความปลอดภัย (Security Audit Log)</span>
-                    <button class="btn btn-sm" onclick="loadSecurityAuditLogs()">รีเฟรช</button>
+                    <button type="button" class="btn btn-sm" onclick="loadSecurityAuditLogs()">รีเฟรช</button>
                 </div>
                 <div class="table-responsive">
-                    <table class="admin-table">
+                    <table class="data-table admin-table">
                         <thead>
                             <tr>
                                 <th>เวลา</th>
@@ -657,11 +657,11 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
     </main>
 
     <!-- ==================== MODAL: EDIT MOVIE METADATA & POSTER ==================== -->
-    <div id="edit-movie-modal" class="modal-backdrop" onclick="if(event.target===this)closeEditModal()">
+    <div id="edit-movie-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="edit-movie-modal-title" onclick="if(event.target===this)closeEditModal()">
         <div class="modal-dialog">
             <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:16px;">
-                <h3 style="font-size:16px; font-weight:700;">แก้ไขข้อมูลภาพยนตร์</h3>
-                <button class="icon-btn" onclick="closeEditModal()">✕</button>
+                <h3 id="edit-movie-modal-title" style="font-size:16px; font-weight:700;">แก้ไขข้อมูลภาพยนตร์</h3>
+                <button type="button" class="icon-btn" onclick="closeEditModal()" aria-label="ปิดหน้าต่างแก้ไข">✕</button>
             </div>
 
             <input type="hidden" id="edit-movie-id">
@@ -693,9 +693,9 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
                     </select>
                 </div>
                 <div class="form-group" style="grid-column: 1 / -1;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                        <label class="form-label" style="margin-bottom:0;">ป้ายกำกับเพิ่มเติม (Tags คั่นด้วยจุลภาค)</label>
-                        <button type="button" id="btn-edit-fetch-meta" class="btn btn-sm" style="height:26px; font-size:11.5px; padding:0 10px;" onclick="adminFetchSingleMovieMeta()">🌐 ดึงเรื่องย่อ & ข้อมูลจากเน็ต</button>
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+                        <label class="form-label" for="edit-tags" style="margin-bottom:0;">ป้ายกำกับเพิ่มเติม (Tags คั่นด้วยจุลภาค)</label>
+                        <button type="button" id="btn-edit-fetch-meta" class="btn btn-sm" onclick="adminFetchSingleMovieMeta()">🌐 ดึงเรื่องย่อ &amp; ข้อมูลจากเน็ต</button>
                     </div>
                     <input id="edit-tags" class="form-input" type="text" placeholder="เช่น นมใหญ่, ออนเซ็น, พี่สาว">
                 </div>
@@ -721,49 +721,49 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
             <div style="padding:12px; background:var(--bg-body); border:1px solid var(--border-subtle); border-radius:var(--radius-sm); margin-bottom:18px;">
                 <div style="font-size:12.5px; font-weight:600; margin-bottom:8px; color:var(--text-secondary);">จัดการรูปปก (Poster / Thumbnail):</div>
                 <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
-                    <img id="edit-poster-preview" src="" style="width:110px; height:68px; object-fit:cover; border-radius:4px; background:#000; border:1px solid var(--border-subtle);">
-                    <div style="display:flex; flex-direction:column; gap:6px; flex:1;">
-                        <div style="display:flex; gap:6px; align-items:center;">
-                            <input id="edit-capture-sec" class="form-input" type="number" value="180" style="width:90px; height:32px;" title="วินาทีในวิดีโอ">
-                            <button class="btn btn-sm" onclick="adminCapturePosterAtSec()">แคปปกจากวินาทีนี้ (FFmpeg)</button>
+                    <img id="edit-poster-preview" src="" alt="ตัวอย่างรูปปก" style="width:110px; height:68px; object-fit:cover; border-radius:6px; background:#000; border:1px solid var(--border-subtle);">
+                    <div style="display:flex; flex-direction:column; gap:8px; flex:1; min-width:180px;">
+                        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                            <input id="edit-capture-sec" class="form-input" type="number" value="180" aria-label="วินาทีที่ต้องการแคปปก" style="width:90px;" title="วินาทีในวิดีโอ">
+                            <button type="button" class="btn btn-sm" onclick="adminCapturePosterAtSec()">แคปปกจากวินาทีนี้ (FFmpeg)</button>
                         </div>
                         <div style="display:flex; gap:6px; align-items:center;">
-                            <input type="file" id="edit-poster-file" accept="image/*" style="font-size:11.5px; color:var(--text-secondary);" onchange="adminUploadCustomPoster(this)">
+                            <input type="file" id="edit-poster-file" accept="image/*" aria-label="อัปโหลดรูปปกใหม่" style="font-size:11.5px; color:var(--text-secondary); max-width:100%;" onchange="adminUploadCustomPoster(this)">
                         </div>
                     </div>
                 </div>
             </div>
 
-            <div style="display:flex; justify-content:space-between; align-items:center; border-top:1px solid var(--border-subtle); padding-top:14px;">
-                <button class="btn btn-sm" style="color:var(--accent);" onclick="adminDeleteMovie(false)">ลบจากฐานข้อมูล</button>
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; border-top:1px solid var(--border-subtle); padding-top:14px;">
+                <button type="button" class="btn btn-sm" style="color:var(--accent);" onclick="adminDeleteMovie(false)">ลบจากฐานข้อมูล</button>
                 <div style="display:flex; gap:8px;">
-                    <button class="btn" onclick="closeEditModal()">ยกเลิก</button>
-                    <button class="btn btn-primary" onclick="saveMovieEdits()">บันทึกข้อมูล</button>
+                    <button type="button" class="btn" onclick="closeEditModal()">ยกเลิก</button>
+                    <button type="button" class="btn btn-primary" onclick="saveMovieEdits()">บันทึกข้อมูล</button>
                 </div>
             </div>
         </div>
     </div>
 
     <!-- Mobile Bottom Navigation (iOS Frosted Glass Dock) -->
-    <nav class="mobile-bottom-nav">
+    <nav class="mobile-bottom-nav" aria-label="เมนูนำทางแอดมิน">
         <a href="/" class="mob-nav-item">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
             <span>หน้าแรก</span>
         </a>
-        <button class="mob-nav-item active" data-mob-tab="tab-overview" onclick="switchAdminMobileTab('tab-overview', this)">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
+        <button type="button" class="mob-nav-item active" data-mob-tab="tab-overview" onclick="switchAdminMobileTab('tab-overview', this)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7"></rect><rect x="14" y="3" width="7" height="7"></rect><rect x="14" y="14" width="7" height="7"></rect><rect x="3" y="14" width="7" height="7"></rect></svg>
             <span>ภาพรวม</span>
         </button>
-        <button class="mob-nav-item" data-mob-tab="tab-movies" onclick="switchAdminMobileTab('tab-movies', this)">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect><line x1="7" y1="2" x2="7" y2="22"></line><line x1="17" y1="2" x2="17" y2="22"></line><line x1="2" y1="12" x2="22" y2="12"></line></svg>
+        <button type="button" class="mob-nav-item" data-mob-tab="tab-movies" onclick="switchAdminMobileTab('tab-movies', this)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect><line x1="7" y1="2" x2="7" y2="22"></line><line x1="17" y1="2" x2="17" y2="22"></line><line x1="2" y1="12" x2="22" y2="12"></line></svg>
             <span>จัดการหนัง</span>
         </button>
-        <button class="mob-nav-item" data-mob-tab="tab-explorer" onclick="switchAdminMobileTab('tab-explorer', this)">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
+        <button type="button" class="mob-nav-item" data-mob-tab="tab-explorer" onclick="switchAdminMobileTab('tab-explorer', this)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>
             <span>โฟลเดอร์</span>
         </button>
-        <button class="mob-nav-item" data-mob-tab="tab-nas-config" onclick="switchAdminMobileTab('tab-nas-config', this)">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+        <button type="button" class="mob-nav-item" data-mob-tab="tab-nas-config" onclick="switchAdminMobileTab('tab-nas-config', this)">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
             <span>ตั้งค่า NAS</span>
         </button>
     </nav>

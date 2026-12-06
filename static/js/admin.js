@@ -1,7 +1,62 @@
 let admCurrentPage = 1;
 let admMoviesCache = {};
-let selectedMovieIds = new Set();
+const selectedMovieIds = new Set();
 let currentNasSubpath = '';
+
+let admMoviesAbortController = null;
+let nasBrowseAbortController = null;
+let adminScanPollTimer = null;
+let autoScanPollTimer = null;
+let metadataPollTimer = null;
+let adminScanPollInFlight = false;
+let autoScanPollInFlight = false;
+let metadataPollInFlight = false;
+
+const ADM_SCAN_BTN_IDLE_HTML = `
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M21 2v6h-6"/><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M3 22v-6h6"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/>
+    </svg>
+    <span>สแกนไฟล์จาก NAS</span>
+`;
+
+function $id(id) {
+    return document.getElementById(id);
+}
+
+function setText(id, val) {
+    const el = $id(id);
+    if (el) el.innerText = val;
+}
+
+function setVal(id, val) {
+    const el = $id(id);
+    if (el) el.value = val;
+}
+
+function escapeHtml(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/[&<>'"]/g,
+        (tag) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
+    );
+}
+const escHtmlAdm = escapeHtml;
+
+function escapeJs(str) {
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '\\x3c')
+        .replace(/>/g, '\\x3e')
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n');
+}
+
+function safeCssColor(color, fallback = '#e11d48') {
+    const s = String(color || '').trim();
+    return /^(#[0-9a-fA-F]{3,8}|rgb\([\d\s,.%]+\)|hsl\([\d\s,.%deg]+\))$/.test(s) ? s : fallback;
+}
 
 document.addEventListener('DOMContentLoaded', () => {
     // Lock Mobile Pinch-to-Zoom & Browser Page Zoom (Native iOS / Android App Feel)
@@ -22,27 +77,42 @@ document.addEventListener('DOMContentLoaded', () => {
     loadAdminActresses();
     loadAutoScanConfig();
 
-    const searchInput = document.getElementById('adm-movie-search');
+    const searchInput = $id('adm-movie-search');
     if (searchInput) {
         searchInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') loadAdminMovies(1);
         });
     }
 
-    const cfgEnabled = document.getElementById('cfg-autoscan-enabled');
+    const cfgEnabled = $id('cfg-autoscan-enabled');
     if (cfgEnabled) cfgEnabled.addEventListener('change', () => { cfgEnabled.dataset.userEdited = 'true'; });
-    const cfgInterval = document.getElementById('cfg-autoscan-interval');
+    const cfgInterval = $id('cfg-autoscan-interval');
     if (cfgInterval) cfgInterval.addEventListener('change', () => { cfgInterval.dataset.userEdited = 'true'; });
 
-    setInterval(pollAdminScanStatus, 2500);
-    setInterval(pollAutoScanStatus, 4000);
+    window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') closeEditModal();
+    });
+
+    adminScanPollTimer = setInterval(pollAdminScanStatus, 2500);
+    autoScanPollTimer = setInterval(pollAutoScanStatus, 4000);
     pollMetadataStatus();
+
+    window.addEventListener('pagehide', () => {
+        if (adminScanPollTimer) clearInterval(adminScanPollTimer);
+        if (autoScanPollTimer) clearInterval(autoScanPollTimer);
+        if (metadataPollTimer) clearInterval(metadataPollTimer);
+        if (admMoviesAbortController) admMoviesAbortController.abort();
+        if (nasBrowseAbortController) nasBrowseAbortController.abort();
+    });
 });
 
 async function safeJson(res) {
     if (res.status === 401) {
         window.location.href = '/login?next=/admin';
         throw new Error('กรุณาเข้าสู่ระบบแอดมินใหม่');
+    }
+    if (res.status === 403) {
+        throw new Error('บัญชีของคุณไม่มีสิทธิ์ผู้ดูแลระบบ (Admin Required)');
     }
     const text = await res.text();
     try {
@@ -53,9 +123,9 @@ async function safeJson(res) {
 }
 
 function switchAdminTab(tabId, btn) {
-    document.querySelectorAll('.adm-tab-pane').forEach(p => p.style.display = 'none');
-    document.querySelectorAll('.admin-tab').forEach(t => t.classList.remove('active'));
-    const pane = document.getElementById(tabId);
+    document.querySelectorAll('.adm-tab-pane').forEach((p) => { p.style.display = 'none'; });
+    document.querySelectorAll('.admin-tab').forEach((t) => t.classList.remove('active'));
+    const pane = $id(tabId);
     if (pane) pane.style.display = 'block';
     if (btn) {
         btn.classList.add('active');
@@ -64,8 +134,7 @@ function switchAdminTab(tabId, btn) {
         if (matchingTopTab) matchingTopTab.classList.add('active');
     }
 
-    // Sync mobile bottom nav active pill
-    document.querySelectorAll('.mobile-bottom-nav .mob-nav-item[data-mob-tab]').forEach(item => {
+    document.querySelectorAll('.mobile-bottom-nav .mob-nav-item[data-mob-tab]').forEach((item) => {
         item.classList.toggle('active', item.getAttribute('data-mob-tab') === tabId);
     });
 
@@ -79,7 +148,7 @@ function switchAdminTab(tabId, btn) {
     else if (tabId === 'tab-users') { loadAdminUsers(); loadSecurityAuditLogs(); }
 }
 
-function switchAdminMobileTab(tabId, mobBtn) {
+function switchAdminMobileTab(tabId) {
     const topBtn = document.querySelector(`.admin-tab[data-tab="${tabId}"]`);
     switchAdminTab(tabId, topBtn);
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -93,47 +162,54 @@ async function loadOverviewData() {
             fetch('/api/nas-status'),
             fetch('/api/stats')
         ]);
-        const nas = await nasRes.json();
-        const stats = await statsRes.json();
+        const [nas, stats] = await Promise.all([safeJson(nasRes), safeJson(statsRes)]);
 
-        const dot = document.getElementById('adm-nas-dot');
-        const badge = document.getElementById('ov-nas-badge');
+        const dot = $id('adm-nas-dot');
+        const badge = $id('ov-nas-badge');
         if (nas.status === 'online') {
-            dot.className = 'status-indicator';
-            badge.className = 'tag tag-sub';
-            badge.innerText = 'ONLINE';
+            if (dot) dot.className = 'status-indicator';
+            if (badge) { badge.className = 'tag tag-sub'; badge.innerText = 'ONLINE'; }
         } else {
-            dot.className = 'status-indicator offline';
-            badge.className = 'tag tag-uncen';
-            badge.innerText = 'OFFLINE';
+            if (dot) dot.className = 'status-indicator offline';
+            if (badge) { badge.className = 'tag tag-uncen'; badge.innerText = 'OFFLINE'; }
         }
 
-        document.getElementById('ov-nas-url').href = nas.synology_url;
-        document.getElementById('ov-nas-url').innerText = nas.synology_url;
-        document.getElementById('ov-http-status').innerHTML = nas.http_connected
-            ? `<span style="color:var(--success);">เชื่อมต่อสำเร็จ (${nas.webapi_ready ? 'WebAPI พร้อมใช้งาน' : 'DSM Online'})</span>`
-            : `<span style="color:var(--text-muted);">ไม่ได้เชื่อมต่อ</span>`;
-        document.getElementById('ov-smb-status').innerHTML = nas.smb_connected
-            ? `<span style="color:var(--success);">Mounted พร้อมใช้งาน</span>`
-            : `<span style="color:var(--accent);">ไม่พบไดรฟ์</span>`;
-        document.getElementById('ov-ping').innerText = `${nas.ping_ms} ms`;
-        document.getElementById('ov-media-path').innerText = nas.media_path || '-';
+        const nasUrlEl = $id('ov-nas-url');
+        if (nasUrlEl && nas.synology_url) {
+            nasUrlEl.href = nas.synology_url;
+            nasUrlEl.innerText = nas.synology_url;
+        }
+        const httpEl = $id('ov-http-status');
+        if (httpEl) {
+            httpEl.innerHTML = nas.http_connected
+                ? `<span style="color:var(--success);">เชื่อมต่อสำเร็จ (${nas.webapi_ready ? 'WebAPI พร้อมใช้งาน' : 'DSM Online'})</span>`
+                : '<span style="color:var(--text-muted);">ไม่ได้เชื่อมต่อ</span>';
+        }
+        const smbEl = $id('ov-smb-status');
+        if (smbEl) {
+            smbEl.innerHTML = nas.smb_connected
+                ? '<span style="color:var(--success);">Mounted พร้อมใช้งาน</span>'
+                : '<span style="color:var(--accent);">ไม่พบไดรฟ์</span>';
+        }
+        setText('ov-ping', `${nas.ping_ms ?? 0} ms`);
+        setText('ov-media-path', nas.media_path || '-');
 
-        // Storage capacity
         if (nas.storage && nas.storage.available) {
-            document.getElementById('ov-storage-pct').innerText = `ใช้งาน ${nas.storage.percent_used}%`;
-            document.getElementById('ov-storage-bar').style.width = `${nas.storage.percent_used}%`;
-            document.getElementById('ov-disk-total').innerText = `${nas.storage.total_tb} TB`;
-            document.getElementById('ov-disk-used').innerText = `${nas.storage.used_tb} TB`;
-            document.getElementById('ov-disk-free').innerText = `${nas.storage.free_tb} TB`;
+            const pct = Math.max(0, Math.min(100, Number(nas.storage.percent_used) || 0));
+            setText('ov-storage-pct', `ใช้งาน ${pct}%`);
+            const bar = $id('ov-storage-bar');
+            if (bar) bar.style.width = `${pct}%`;
+            setText('ov-disk-total', `${nas.storage.total_tb} TB`);
+            setText('ov-disk-used', `${nas.storage.used_tb} TB`);
+            setText('ov-disk-free', `${nas.storage.free_tb} TB`);
         } else {
-            document.getElementById('ov-storage-pct').innerText = 'N/A';
+            setText('ov-storage-pct', 'N/A');
         }
 
-        document.getElementById('ov-lib-size').innerText = `${stats.total_tb} TB (${stats.total_movies} เรื่อง)`;
-        document.getElementById('ov-last-scan').innerText = stats.last_scan || '-';
+        setText('ov-lib-size', `${stats.total_tb || 0} TB (${(stats.total_movies || 0).toLocaleString()} เรื่อง)`);
+        setText('ov-last-scan', stats.last_scan || '-');
     } catch (e) {
-        console.error(e);
+        console.error('Failed to load overview:', e);
     }
 }
 
@@ -145,9 +221,9 @@ async function runMaintenance(taskName) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ task: taskName })
         });
-        const data = await res.json();
+        const data = await safeJson(res);
         if (data.success) {
-            showAdminToast(data.message);
+            showAdminToast(data.message || 'ดำเนินการเสร็จสิ้น');
             loadOverviewData();
         } else {
             showAdminToast(data.error || 'เกิดข้อผิดพลาด', true);
@@ -158,9 +234,11 @@ async function runMaintenance(taskName) {
 }
 
 async function adminTriggerScan() {
-    const btn = document.getElementById('adm-btn-scan');
-    btn.disabled = true;
-    btn.innerHTML = `<span class="spinner"></span> <span>กำลังสแกน...</span>`;
+    const btn = $id('adm-btn-scan');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner"></span> <span>กำลังสแกน...</span>';
+    }
     try {
         const res = await fetch('/api/scan', {
             method: 'POST',
@@ -170,41 +248,55 @@ async function adminTriggerScan() {
         await safeJson(res);
         showAdminToast('เริ่มการสแกนไฟล์ภาพยนตร์บน Synology NAS แล้ว');
     } catch (e) {
-        btn.disabled = false;
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = ADM_SCAN_BTN_IDLE_HTML;
+        }
         showAdminToast(e.message, true);
     }
 }
 
 async function pollAdminScanStatus() {
+    if (document.hidden || adminScanPollInFlight) return;
+    const btn = $id('adm-btn-scan');
+    if (!btn) return;
+    adminScanPollInFlight = true;
     try {
         const res = await fetch('/api/scan-status');
+        if (!res.ok) return;
         const data = await res.json();
-        const btn = document.getElementById('adm-btn-scan');
-        if (!btn) return;
         if (data.is_scanning) {
             btn.disabled = true;
-            btn.innerHTML = `<span class="spinner"></span> <span>สแกน ${data.progress_percent}%</span>`;
+            btn.innerHTML = `<span class="spinner"></span> <span>สแกน ${Number(data.progress_percent) || 0}%</span>`;
         } else if (btn.disabled) {
             btn.disabled = false;
-            btn.innerHTML = `<span>สแกนไฟล์จาก NAS</span>`;
-            showAdminToast(`สแกนเสร็จสิ้น พบทั้งหมด ${data.total_found} เรื่อง`);
+            btn.innerHTML = ADM_SCAN_BTN_IDLE_HTML;
+            showAdminToast(`สแกนเสร็จสิ้น พบทั้งหมด ${Number(data.total_found) || 0} เรื่อง`);
             loadOverviewData();
             loadAdminMovies(admCurrentPage);
         }
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+        adminScanPollInFlight = false;
+    }
 }
 
 // ==================== TAB 2: MOVIE & METADATA MANAGER ====================
 
 async function loadAdminMovies(page = 1) {
-    admCurrentPage = page;
-    const search = document.getElementById('adm-movie-search').value.trim();
-    const filter = document.getElementById('adm-movie-filter').value;
-    const sortEl = document.getElementById('adm-movie-sort');
+    const tbody = $id('adm-movies-tbody');
+    if (!tbody) return;
+
+    admCurrentPage = Math.max(1, Number(page) || 1);
+    const searchEl = $id('adm-movie-search');
+    const filterEl = $id('adm-movie-filter');
+    const sortEl = $id('adm-movie-sort');
+    const search = searchEl ? searchEl.value.trim() : '';
+    const filter = filterEl ? filterEl.value : '';
     const sort = sortEl ? sortEl.value : 'newest';
 
     const params = new URLSearchParams({
-        page,
+        page: admCurrentPage,
         per_page: 25,
         include_hidden: '1',
         sort
@@ -213,31 +305,41 @@ async function loadAdminMovies(page = 1) {
     if (filter === 'sub_thai') params.set('sub_thai', '1');
     if (filter === 'uncensored') params.set('uncensored', '1');
 
+    if (admMoviesAbortController) admMoviesAbortController.abort();
+    const controller = new AbortController();
+    admMoviesAbortController = controller;
+
     try {
-        const res = await fetch(`/api/movies?${params.toString()}`);
-        const data = await res.json();
-        const tbody = document.getElementById('adm-movies-tbody');
+        const res = await fetch(`/api/movies?${params.toString()}`, { signal: controller.signal });
+        const data = await safeJson(res);
+        if (controller.signal.aborted) return;
+
         admMoviesCache = {};
         selectedMovieIds.clear();
         updateBatchBar();
-        document.getElementById('adm-check-all').checked = false;
+        const checkAll = $id('adm-check-all');
+        if (checkAll) checkAll.checked = false;
 
+        const pag = $id('adm-movies-pagination');
         if (!data.movies || data.movies.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:32px; color:var(--text-muted);">ไม่พบข้อมูลภาพยนตร์</td></tr>`;
-            document.getElementById('adm-movies-pagination').innerHTML = '';
+            tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:32px; color:var(--text-muted);">ไม่พบข้อมูลภาพยนตร์</td></tr>';
+            if (pag) pag.innerHTML = '';
             return;
         }
 
-        tbody.innerHTML = data.movies.map(m => {
+        tbody.innerHTML = data.movies.map((m) => {
             admMoviesCache[m.id] = m;
+            const safeIdUrl = encodeURIComponent(m.id);
+            const safeIdJs = escapeJs(m.id);
+            const safeIdAttr = escapeHtml(m.id);
             return `
                 <tr style="${m.is_hidden ? 'opacity:0.45;' : ''}">
                     <td>
-                        <input type="checkbox" class="adm-row-check" value="${m.id}" onchange="toggleMovieSelection('${m.id}', this.checked)">
+                        <input type="checkbox" class="adm-row-check" value="${safeIdAttr}" onchange="toggleMovieSelection('${safeIdJs}', this.checked)">
                     </td>
                     <td>
-                        <a href="/player/${m.id}" target="_blank">
-                            <img src="/poster/${m.id}" loading="lazy" style="width:68px; height:42px; object-fit:cover; border-radius:4px; background:#0d0f17; display:block;">
+                        <a href="/player/${safeIdUrl}" target="_blank">
+                            <img src="/poster/${safeIdUrl}" loading="lazy" decoding="async" style="width:68px; height:42px; object-fit:cover; border-radius:4px; background:#0d0f17; display:block;" alt="">
                         </a>
                     </td>
                     <td>
@@ -253,40 +355,41 @@ async function loadAdminMovies(page = 1) {
                         <div style="font-size:11px; color:var(--text-muted); font-family:'JetBrains Mono',monospace;">${escapeHtml((m.file_date || '').slice(0, 16))}</div>
                     </td>
                     <td>
-                        <div>${m.size_fmt}</div>
+                        <div>${escapeHtml(m.size_fmt || '')}</div>
                         <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(m.quality)}</div>
                     </td>
                     <td>
                         <div style="display:flex; gap:4px; flex-wrap:wrap;">
-                            ${m.has_sub_thai ? `<span class="tag tag-sub">ซับไทย</span>` : ''}
-                            ${m.is_uncensored ? `<span class="tag tag-uncen">ไร้เซ็น</span>` : ''}
-                            ${m.is_hidden ? `<span class="tag tag-quality">ซ่อน</span>` : ''}
+                            ${m.has_sub_thai ? '<span class="tag tag-sub">ซับไทย</span>' : ''}
+                            ${m.is_uncensored ? '<span class="tag tag-uncen">ไร้เซ็น</span>' : ''}
+                            ${m.is_hidden ? '<span class="tag tag-quality">ซ่อน</span>' : ''}
                         </div>
                     </td>
                     <td style="text-align:right; white-space:nowrap;">
-                        <a href="/player/${m.id}" target="_blank" class="btn btn-sm">เล่น</a>
-                        <button class="btn btn-sm" onclick="openEditModal('${m.id}')">แก้ไข</button>
+                        <a href="/player/${safeIdUrl}" target="_blank" class="btn btn-sm">เล่น</a>
+                        <button type="button" class="btn btn-sm" onclick="openEditModal('${safeIdJs}')">แก้ไข</button>
                     </td>
                 </tr>
             `;
         }).join('');
 
-        // Render pagination
-        const pag = document.getElementById('adm-movies-pagination');
-        pag.innerHTML = `
-            <div style="font-size:12.5px; color:var(--text-muted);">หน้า ${data.page} / ${data.total_pages} (รวม ${data.total.toLocaleString()} เรื่อง)</div>
-            <div class="page-numbers">
-                <button class="page-btn" ${data.page <= 1 ? 'disabled' : ''} onclick="loadAdminMovies(${data.page - 1})">ก่อนหน้า</button>
-                <button class="page-btn" ${data.page >= data.total_pages ? 'disabled' : ''} onclick="loadAdminMovies(${data.page + 1})">ถัดไป</button>
-            </div>
-        `;
+        if (pag) {
+            pag.innerHTML = `
+                <div style="font-size:12.5px; color:var(--text-muted);">หน้า ${data.page} / ${data.total_pages} (รวม ${(Number(data.total) || 0).toLocaleString()} เรื่อง)</div>
+                <div class="page-numbers">
+                    <button type="button" class="page-btn" ${data.page <= 1 ? 'disabled' : ''} onclick="loadAdminMovies(${data.page - 1})">ก่อนหน้า</button>
+                    <button type="button" class="page-btn" ${data.page >= data.total_pages ? 'disabled' : ''} onclick="loadAdminMovies(${data.page + 1})">ถัดไป</button>
+                </div>
+            `;
+        }
     } catch (e) {
-        console.error(e);
+        if (e && e.name === 'AbortError') return;
+        console.error('Failed to load admin movies:', e);
     }
 }
 
 function toggleSelectAllMovies(checked) {
-    document.querySelectorAll('.adm-row-check').forEach(cb => {
+    document.querySelectorAll('.adm-row-check').forEach((cb) => {
         cb.checked = checked;
         if (checked) selectedMovieIds.add(cb.value);
         else selectedMovieIds.delete(cb.value);
@@ -301,11 +404,12 @@ function toggleMovieSelection(id, checked) {
 }
 
 function updateBatchBar() {
-    const bar = document.getElementById('batch-bar');
-    const countEl = document.getElementById('batch-count');
+    const bar = $id('batch-bar');
+    const countEl = $id('batch-count');
+    if (!bar) return;
     if (selectedMovieIds.size > 0) {
         bar.style.display = 'flex';
-        countEl.innerText = `เลือก ${selectedMovieIds.size} รายการ`;
+        if (countEl) countEl.innerText = `เลือก ${selectedMovieIds.size} รายการ`;
     } else {
         bar.style.display = 'none';
     }
@@ -327,6 +431,7 @@ async function batchDeleteSelected() {
 }
 
 async function executeBatchAction(action, value) {
+    if (selectedMovieIds.size === 0) return;
     try {
         const res = await fetch('/api/admin/movies/batch', {
             method: 'POST',
@@ -337,10 +442,12 @@ async function executeBatchAction(action, value) {
                 value
             })
         });
-        const data = await res.json();
+        const data = await safeJson(res);
         if (data.success) {
             showAdminToast(`อัปเดตสำเร็จ ${data.affected} รายการ`);
             loadAdminMovies(admCurrentPage);
+        } else {
+            showAdminToast(data.error || 'ดำเนินการไม่สำเร็จ', true);
         }
     } catch (e) {
         showAdminToast(e.message, true);
@@ -349,39 +456,45 @@ async function executeBatchAction(action, value) {
 
 function openEditModal(id) {
     const m = admMoviesCache[id];
-    if (!m) return;
-    document.getElementById('edit-movie-id').value = m.id;
-    document.getElementById('edit-code').value = m.code || '';
-    document.getElementById('edit-actress').value = m.actress || '';
-    document.getElementById('edit-title').value = m.title || '';
-    document.getElementById('edit-collection').value = m.collection || '';
-    document.getElementById('edit-quality').value = m.quality || '1080p FHD';
-    document.getElementById('edit-tags').value = m.tags || '';
-    const descEl = document.getElementById('edit-description');
-    if (descEl) descEl.value = m.description || '';
-    document.getElementById('edit-sub-thai').checked = Boolean(m.has_sub_thai);
-    document.getElementById('edit-uncensored').checked = Boolean(m.is_uncensored);
-    document.getElementById('edit-hidden').checked = Boolean(m.is_hidden);
-    document.getElementById('edit-poster-preview').src = `/poster/${m.id}?t=${Date.now()}`;
-    const modal = document.getElementById('edit-movie-modal');
+    const modal = $id('edit-movie-modal');
+    if (!m || !modal) return;
+    setVal('edit-movie-id', m.id);
+    setVal('edit-code', m.code || '');
+    setVal('edit-actress', m.actress || '');
+    setVal('edit-title', m.title || '');
+    setVal('edit-collection', m.collection || '');
+    setVal('edit-quality', m.quality || '1080p FHD');
+    setVal('edit-tags', m.tags || '');
+    setVal('edit-description', m.description || '');
+
+    const subEl = $id('edit-sub-thai');
+    if (subEl) subEl.checked = Boolean(m.has_sub_thai);
+    const uncenEl = $id('edit-uncensored');
+    if (uncenEl) uncenEl.checked = Boolean(m.is_uncensored);
+    const hiddenEl = $id('edit-hidden');
+    if (hiddenEl) hiddenEl.checked = Boolean(m.is_hidden);
+    const preview = $id('edit-poster-preview');
+    if (preview) preview.src = `/poster/${encodeURIComponent(m.id)}?t=${Date.now()}`;
+
     modal.classList.add('open', 'is-active');
 }
 
 function closeEditModal() {
-    const modal = document.getElementById('edit-movie-modal');
+    const modal = $id('edit-movie-modal');
     if (modal) modal.classList.remove('open', 'is-active');
 }
 
 async function adminFetchSingleMovieMeta() {
-    const id = document.getElementById('edit-movie-id').value;
-    const btn = document.getElementById('btn-edit-fetch-meta');
+    const idEl = $id('edit-movie-id');
+    const id = idEl ? idEl.value : '';
+    const btn = $id('btn-edit-fetch-meta');
     if (!id) return;
     if (btn) {
         btn.disabled = true;
         btn.innerText = 'กำลังค้นหา...';
     }
     try {
-        const res = await fetch(`/api/movie/${id}/fetch-metadata`, {
+        const res = await fetch(`/api/movie/${encodeURIComponent(id)}/fetch-metadata`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({})
@@ -389,13 +502,13 @@ async function adminFetchSingleMovieMeta() {
         const data = await safeJson(res);
         if (data.success && data.metadata) {
             const meta = data.metadata;
-            if (meta.title) document.getElementById('edit-title').value = meta.title;
-            if (meta.tags) document.getElementById('edit-tags').value = meta.tags;
-            if (meta.actress && (!document.getElementById('edit-actress').value || document.getElementById('edit-actress').value === 'Unknown Actress')) {
-                document.getElementById('edit-actress').value = meta.actress;
+            if (meta.title) setVal('edit-title', meta.title);
+            if (meta.tags) setVal('edit-tags', meta.tags);
+            const actressEl = $id('edit-actress');
+            if (actressEl && meta.actress && (!actressEl.value || actressEl.value === 'Unknown Actress')) {
+                actressEl.value = meta.actress;
             }
-            const descEl = document.getElementById('edit-description');
-            if (descEl && meta.description) descEl.value = meta.description;
+            if (meta.description) setVal('edit-description', meta.description);
             showAdminToast(`ดึงข้อมูล ${meta.code || ''} สำเร็จ`);
             loadAdminMovies(admCurrentPage);
         } else {
@@ -412,28 +525,30 @@ async function adminFetchSingleMovieMeta() {
 }
 
 async function saveMovieEdits() {
-    const id = document.getElementById('edit-movie-id').value;
-    const descEl = document.getElementById('edit-description');
+    const idEl = $id('edit-movie-id');
+    const id = idEl ? idEl.value : '';
+    if (!id) return;
+    const descEl = $id('edit-description');
     const payload = {
-        code: document.getElementById('edit-code').value,
-        actress: document.getElementById('edit-actress').value,
-        title: document.getElementById('edit-title').value,
-        collection: document.getElementById('edit-collection').value,
-        quality: document.getElementById('edit-quality').value,
-        tags: document.getElementById('edit-tags').value,
+        code: ($id('edit-code') || {}).value || '',
+        actress: ($id('edit-actress') || {}).value || '',
+        title: ($id('edit-title') || {}).value || '',
+        collection: ($id('edit-collection') || {}).value || '',
+        quality: ($id('edit-quality') || {}).value || '',
+        tags: ($id('edit-tags') || {}).value || '',
         description: descEl ? descEl.value : undefined,
-        has_sub_thai: document.getElementById('edit-sub-thai').checked,
-        is_uncensored: document.getElementById('edit-uncensored').checked,
-        is_hidden: document.getElementById('edit-hidden').checked
+        has_sub_thai: Boolean(($id('edit-sub-thai') || {}).checked),
+        is_uncensored: Boolean(($id('edit-uncensored') || {}).checked),
+        is_hidden: Boolean(($id('edit-hidden') || {}).checked)
     };
 
     try {
-        const res = await fetch(`/api/admin/movie/${id}`, {
+        const res = await fetch(`/api/admin/movie/${encodeURIComponent(id)}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        const data = await res.json();
+        const data = await safeJson(res);
         if (data.success) {
             showAdminToast('บันทึกการแก้ไขเรียบร้อยแล้ว');
             closeEditModal();
@@ -447,18 +562,20 @@ async function saveMovieEdits() {
 }
 
 async function adminCapturePosterAtSec() {
-    const id = document.getElementById('edit-movie-id').value;
-    const sec = parseFloat(document.getElementById('edit-capture-sec').value || 180);
+    const id = ($id('edit-movie-id') || {}).value || '';
+    if (!id) return;
+    const sec = parseFloat(($id('edit-capture-sec') || {}).value || 180);
     showAdminToast('กำลังดึงภาพปกด้วย FFmpeg...');
     try {
-        const res = await fetch(`/api/movie/${id}/capture-poster`, {
+        const res = await fetch(`/api/movie/${encodeURIComponent(id)}/capture-poster`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ timestamp_sec: sec })
+            body: JSON.stringify({ timestamp_sec: isNaN(sec) ? 180 : sec })
         });
-        const data = await res.json();
+        const data = await safeJson(res);
         if (data.success) {
-            document.getElementById('edit-poster-preview').src = `/poster/${id}?t=${Date.now()}`;
+            const preview = $id('edit-poster-preview');
+            if (preview) preview.src = `/poster/${encodeURIComponent(id)}?t=${Date.now()}`;
             showAdminToast('อัปเดตรูปปกสำเร็จ');
         } else {
             showAdminToast(data.error || 'ไม่สามารถดึงปกได้', true);
@@ -469,40 +586,48 @@ async function adminCapturePosterAtSec() {
 }
 
 function adminUploadCustomPoster(input) {
-    if (!input.files || !input.files[0]) return;
-    const id = document.getElementById('edit-movie-id').value;
+    if (!input || !input.files || !input.files[0]) return;
+    const id = ($id('edit-movie-id') || {}).value || '';
+    if (!id) return;
+    const file = input.files[0];
     const reader = new FileReader();
     reader.onload = async (e) => {
         try {
-            const res = await fetch(`/api/movie/${id}/capture-poster`, {
+            const res = await fetch(`/api/movie/${encodeURIComponent(id)}/capture-poster`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ image_base64: e.target.result })
             });
-            const data = await res.json();
+            const data = await safeJson(res);
             if (data.success) {
-                document.getElementById('edit-poster-preview').src = `/poster/${id}?t=${Date.now()}`;
+                const preview = $id('edit-poster-preview');
+                if (preview) preview.src = `/poster/${encodeURIComponent(id)}?t=${Date.now()}`;
                 showAdminToast('อัปโหลดรูปปกสำเร็จ');
+            } else {
+                showAdminToast(data.error || 'อัปโหลดล้มเหลว', true);
             }
         } catch (err) {
-            showAdminToast('อัปโหลดล้มเหลว', true);
+            showAdminToast(err.message || 'อัปโหลดล้มเหลว', true);
+        } finally {
+            input.value = '';
         }
     };
-    reader.readAsDataURL(input.files[0]);
+    reader.readAsDataURL(file);
 }
 
 async function adminDeleteMovie(deletePhysical = false) {
-    const id = document.getElementById('edit-movie-id').value;
+    const id = ($id('edit-movie-id') || {}).value || '';
+    if (!id) return;
     if (!confirm('ยืนยันการลบรายการนี้ออกจากฐานข้อมูล?')) return;
     try {
-        const res = await fetch(`/api/admin/movie/${id}?delete_file=${deletePhysical ? '1' : '0'}`, { method: 'DELETE' });
-        const data = await res.json();
+        const res = await fetch(`/api/admin/movie/${encodeURIComponent(id)}?delete_file=${deletePhysical ? '1' : '0'}`, { method: 'DELETE' });
+        const data = await safeJson(res);
         if (data.success) {
             showAdminToast('ลบรายการเรียบร้อยแล้ว');
             closeEditModal();
             loadAdminMovies(admCurrentPage);
         } else {
-            showAdminToast(data.error, true);
+            showAdminToast(data.error || 'ลบรายการไม่สำเร็จ', true);
         }
     } catch (e) {
         showAdminToast(e.message, true);
@@ -512,49 +637,56 @@ async function adminDeleteMovie(deletePhysical = false) {
 // ==================== TAB 3: NAS FILE EXPLORER ====================
 
 async function browseNasPath(subpath = '') {
-    currentNasSubpath = subpath;
-    document.getElementById('nas-current-path').innerText = '/' + (subpath || '');
-    const tbody = document.getElementById('nas-explorer-tbody');
-    tbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding:24px;"><span class="spinner"></span></td></tr>`;
+    currentNasSubpath = subpath || '';
+    setText('nas-current-path', '/' + currentNasSubpath);
+    const tbody = $id('nas-explorer-tbody');
+    if (!tbody) return;
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:24px;"><span class="spinner"></span></td></tr>';
+
+    if (nasBrowseAbortController) nasBrowseAbortController.abort();
+    const controller = new AbortController();
+    nasBrowseAbortController = controller;
 
     try {
-        const res = await fetch(`/api/admin/nas-browse?subpath=${encodeURIComponent(subpath)}`);
-        const data = await res.json();
+        const res = await fetch(`/api/admin/nas-browse?subpath=${encodeURIComponent(currentNasSubpath)}`, { signal: controller.signal });
+        const data = await safeJson(res);
+        if (controller.signal.aborted) return;
+
         if (!data.success) {
-            tbody.innerHTML = `<tr><td colspan="4" style="color:var(--accent); text-align:center; padding:24px;">${escapeHtml(data.error)}</td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="4" style="color:var(--accent); text-align:center; padding:24px;">${escapeHtml(data.error || 'ไม่สามารถเปิดโฟลเดอร์ได้')}</td></tr>`;
             return;
         }
 
-        document.getElementById('nas-browse-mode').innerText = data.mode === 'local_smb' ? 'SMB / Mounted Path' : 'Synology FileStation API';
+        setText('nas-browse-mode', data.mode === 'local_smb' ? 'SMB / Mounted Path' : 'Synology FileStation API');
 
         if (!data.items || data.items.length === 0) {
-            tbody.innerHTML = `<tr><td colspan="4" style="text-align:center; padding:24px; color:var(--text-muted);">โฟลเดอร์ว่างเปล่า</td></tr>`;
+            tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:24px; color:var(--text-muted);">โฟลเดอร์ว่างเปล่า</td></tr>';
             return;
         }
 
-        tbody.innerHTML = data.items.map(item => {
+        tbody.innerHTML = data.items.map((item) => {
             if (item.is_dir) {
                 return `
                     <tr style="cursor:pointer;" onclick="browseNasPath('${escapeJs(item.rel_path)}')">
                         <td style="font-weight:600; color:#fff;">📁 ${escapeHtml(item.name)}</td>
                         <td><span class="tag tag-quality">Folder</span></td>
                         <td>-</td>
-                        <td style="color:var(--text-muted);">${item.modified}</td>
-                    </tr>
-                `;
-            } else {
-                return `
-                    <tr>
-                        <td style="color:var(--text-primary);">${escapeHtml(item.name)}</td>
-                        <td><span class="tag tag-code">${escapeHtml(item.ext || 'file')}</span></td>
-                        <td>${item.size_fmt}</td>
-                        <td style="color:var(--text-muted);">${item.modified}</td>
+                        <td style="color:var(--text-muted);">${escapeHtml(item.modified || '-')}</td>
                     </tr>
                 `;
             }
+            return `
+                <tr>
+                    <td style="color:var(--text-primary);">${escapeHtml(item.name)}</td>
+                    <td><span class="tag tag-code">${escapeHtml(item.ext || 'file')}</span></td>
+                    <td>${escapeHtml(item.size_fmt || '-')}</td>
+                    <td style="color:var(--text-muted);">${escapeHtml(item.modified || '-')}</td>
+                </tr>
+            `;
         }).join('');
     } catch (e) {
-        tbody.innerHTML = `<tr><td colspan="4" style="color:var(--accent); text-align:center; padding:24px;">${e.message}</td></tr>`;
+        if (e && e.name === 'AbortError') return;
+        tbody.innerHTML = `<tr><td colspan="4" style="color:var(--accent); text-align:center; padding:24px;">${escapeHtml(e.message)}</td></tr>`;
     }
 }
 
@@ -570,32 +702,32 @@ function browseNasUp() {
 async function loadNasConfig() {
     try {
         const res = await fetch('/api/admin/nas-config');
-        const data = await res.json();
+        const data = await safeJson(res);
         const cfg = data.config || {};
 
-        document.getElementById('cfg-nas-mode').value = cfg.nas_mode || 'auto';
-        document.getElementById('cfg-nas-protocol').value = cfg.nas_protocol || 'http';
-        document.getElementById('cfg-nas-host').value = cfg.nas_host || '192.168.0.19';
-        document.getElementById('cfg-nas-port').value = cfg.nas_port || 5000;
-        document.getElementById('cfg-nas-local-path').value = cfg.nas_local_path || '';
-        document.getElementById('cfg-nas-unc-path').value = cfg.nas_unc_path || '';
-        document.getElementById('cfg-nas-username').value = cfg.nas_username || '';
-        document.getElementById('cfg-nas-password').value = cfg.nas_password || '';
-        document.getElementById('cfg-nas-share-path').value = cfg.nas_share_path || '/Share File/Bittorrent/Movie/Japan';
+        setVal('cfg-nas-mode', cfg.nas_mode || 'auto');
+        setVal('cfg-nas-protocol', cfg.nas_protocol || 'http');
+        setVal('cfg-nas-host', cfg.nas_host || '192.168.0.19');
+        setVal('cfg-nas-port', cfg.nas_port || 5000);
+        setVal('cfg-nas-local-path', cfg.nas_local_path || '');
+        setVal('cfg-nas-unc-path', cfg.nas_unc_path || '');
+        setVal('cfg-nas-username', cfg.nas_username || '');
+        setVal('cfg-nas-password', cfg.nas_password || '');
+        setVal('cfg-nas-share-path', cfg.nas_share_path || '/Share File/Bittorrent/Movie/Japan');
     } catch (e) {}
 }
 
 async function saveNasConfiguration() {
     const payload = {
-        nas_mode: document.getElementById('cfg-nas-mode').value,
-        nas_protocol: document.getElementById('cfg-nas-protocol').value,
-        nas_host: document.getElementById('cfg-nas-host').value.trim(),
-        nas_port: document.getElementById('cfg-nas-port').value,
-        nas_local_path: document.getElementById('cfg-nas-local-path').value.trim(),
-        nas_unc_path: document.getElementById('cfg-nas-unc-path').value.trim(),
-        nas_username: document.getElementById('cfg-nas-username').value.trim(),
-        nas_password: document.getElementById('cfg-nas-password').value,
-        nas_share_path: document.getElementById('cfg-nas-share-path').value.trim()
+        nas_mode: ($id('cfg-nas-mode') || {}).value || 'auto',
+        nas_protocol: ($id('cfg-nas-protocol') || {}).value || 'http',
+        nas_host: (($id('cfg-nas-host') || {}).value || '').trim(),
+        nas_port: ($id('cfg-nas-port') || {}).value || 5000,
+        nas_local_path: (($id('cfg-nas-local-path') || {}).value || '').trim(),
+        nas_unc_path: (($id('cfg-nas-unc-path') || {}).value || '').trim(),
+        nas_username: (($id('cfg-nas-username') || {}).value || '').trim(),
+        nas_password: ($id('cfg-nas-password') || {}).value || '',
+        nas_share_path: (($id('cfg-nas-share-path') || {}).value || '').trim()
     };
 
     try {
@@ -604,10 +736,12 @@ async function saveNasConfiguration() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        const data = await res.json();
+        const data = await safeJson(res);
         if (data.success) {
             showAdminToast('บันทึกการตั้งค่าการเชื่อมต่อ Synology NAS เรียบร้อยแล้ว');
             loadOverviewData();
+        } else {
+            showAdminToast(data.error || 'บันทึกการตั้งค่าไม่สำเร็จ', true);
         }
     } catch (e) {
         showAdminToast(e.message, true);
@@ -615,17 +749,19 @@ async function saveNasConfiguration() {
 }
 
 async function testSynologyWebApi() {
-    const resultBox = document.getElementById('webapi-test-result');
-    resultBox.style.display = 'block';
-    resultBox.style.color = 'var(--text-secondary)';
-    resultBox.innerText = 'กำลังเชื่อมต่อกับ Synology DSM WebAPI...';
+    const resultBox = $id('webapi-test-result');
+    if (resultBox) {
+        resultBox.style.display = 'block';
+        resultBox.style.color = 'var(--text-secondary)';
+        resultBox.innerText = 'กำลังเชื่อมต่อกับ Synology DSM WebAPI...';
+    }
 
     const payload = {
-        nas_protocol: document.getElementById('cfg-nas-protocol').value,
-        nas_host: document.getElementById('cfg-nas-host').value.trim(),
-        nas_port: document.getElementById('cfg-nas-port').value,
-        nas_username: document.getElementById('cfg-nas-username').value.trim(),
-        nas_password: document.getElementById('cfg-nas-password').value
+        nas_protocol: ($id('cfg-nas-protocol') || {}).value || 'http',
+        nas_host: (($id('cfg-nas-host') || {}).value || '').trim(),
+        nas_port: ($id('cfg-nas-port') || {}).value || 5000,
+        nas_username: (($id('cfg-nas-username') || {}).value || '').trim(),
+        nas_password: ($id('cfg-nas-password') || {}).value || ''
     };
 
     try {
@@ -634,18 +770,21 @@ async function testSynologyWebApi() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
         });
-        const data = await res.json();
+        const data = await safeJson(res);
+        if (!resultBox) return;
         if (data.success) {
-            const shareNames = (data.shares || []).map(s => s.path).join(', ');
+            const shareNames = (data.shares || []).map((s) => s.path).join(', ');
             resultBox.style.color = 'var(--success)';
             resultBox.innerText = `เชื่อมต่อสำเร็จ! พบ Shared Folders บน NAS: ${shareNames}`;
         } else {
             resultBox.style.color = 'var(--accent)';
-            resultBox.innerText = `ผลการทดสอบ: ${data.error}`;
+            resultBox.innerText = `ผลการทดสอบ: ${data.error || 'ไม่สำเร็จ'}`;
         }
     } catch (e) {
-        resultBox.style.color = 'var(--accent)';
-        resultBox.innerText = `เกิดข้อผิดพลาด: ${e.message}`;
+        if (resultBox) {
+            resultBox.style.color = 'var(--accent)';
+            resultBox.innerText = `เกิดข้อผิดพลาด: ${e.message}`;
+        }
     }
 }
 
@@ -654,27 +793,34 @@ async function testSynologyWebApi() {
 async function loadAutoScanConfig() {
     try {
         const res = await fetch('/api/admin/auto-scan/status');
-        const data = await res.json();
+        const data = await safeJson(res);
         updateAutoScanUI(data);
     } catch (e) {}
 }
 
 async function pollAutoScanStatus() {
+    if (document.hidden || autoScanPollInFlight) return;
+    autoScanPollInFlight = true;
     try {
         const res = await fetch('/api/admin/auto-scan/status');
+        if (!res.ok) return;
         const data = await res.json();
         updateAutoScanUI(data);
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+        autoScanPollInFlight = false;
+    }
 }
 
 function updateAutoScanUI(d) {
-    const enabledSelect = document.getElementById('cfg-autoscan-enabled');
-    const intervalSelect = document.getElementById('cfg-autoscan-interval');
-    const badge = document.getElementById('auto-scan-status-badge');
-    const lastRun = document.getElementById('autoscan-last-run');
-    const nextRun = document.getElementById('autoscan-next-run');
-    const lastSummary = document.getElementById('autoscan-last-summary');
-    const nowBtn = document.getElementById('btn-autoscan-now');
+    if (!d) return;
+    const enabledSelect = $id('cfg-autoscan-enabled');
+    const intervalSelect = $id('cfg-autoscan-interval');
+    const badge = $id('auto-scan-status-badge');
+    const lastRun = $id('autoscan-last-run');
+    const nextRun = $id('autoscan-next-run');
+    const lastSummary = $id('autoscan-last-summary');
+    const nowBtn = $id('btn-autoscan-now');
 
     if (enabledSelect && !enabledSelect.dataset.userEdited) {
         enabledSelect.value = d.enabled ? '1' : '0';
@@ -717,27 +863,26 @@ function updateAutoScanUI(d) {
         }
     }
     if (lastSummary) lastSummary.innerText = d.last_summary || '-';
-
-    if (nowBtn) {
-        nowBtn.disabled = d.is_scanning;
-    }
+    if (nowBtn) nowBtn.disabled = Boolean(d.is_scanning);
 }
 
 async function saveAutoScanConfig() {
-    const enabled = document.getElementById('cfg-autoscan-enabled').value === '1';
-    const interval = parseInt(document.getElementById('cfg-autoscan-interval').value) || 60;
+    const enabledEl = $id('cfg-autoscan-enabled');
+    const intervalEl = $id('cfg-autoscan-interval');
+    const enabled = enabledEl ? enabledEl.value === '1' : false;
+    const interval = intervalEl ? (parseInt(intervalEl.value, 10) || 60) : 60;
 
     try {
         const res = await fetch('/api/admin/auto-scan/config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled: enabled, interval_minutes: interval })
+            body: JSON.stringify({ enabled, interval_minutes: interval })
         });
-        const data = await res.json();
+        const data = await safeJson(res);
         if (data.success) {
             showAdminToast(data.message || 'บันทึกการตั้งค่าสแกนอัตโนมัติแล้ว');
-            delete document.getElementById('cfg-autoscan-enabled').dataset.userEdited;
-            delete document.getElementById('cfg-autoscan-interval').dataset.userEdited;
+            if (enabledEl) delete enabledEl.dataset.userEdited;
+            if (intervalEl) delete intervalEl.dataset.userEdited;
             updateAutoScanUI(data.config);
         } else {
             showAdminToast(data.error || 'เกิดข้อผิดพลาด', true);
@@ -748,7 +893,7 @@ async function saveAutoScanConfig() {
 }
 
 async function triggerImmediateAutoScan() {
-    const btn = document.getElementById('btn-autoscan-now');
+    const btn = $id('btn-autoscan-now');
     if (btn) btn.disabled = true;
     try {
         const res = await fetch('/api/admin/auto-scan/run-now', {
@@ -768,23 +913,25 @@ async function triggerImmediateAutoScan() {
 // ==================== TAB 5: ACTRESS MANAGER ====================
 
 async function loadAdminActresses() {
+    const tbody = $id('adm-actresses-tbody');
+    if (!tbody) return;
     try {
         const res = await fetch('/api/actresses');
-        const data = await res.json();
-        const tbody = document.getElementById('adm-actresses-tbody');
+        const data = await safeJson(res);
 
-        tbody.innerHTML = (data.actresses || []).map(a => {
+        tbody.innerHTML = (data.actresses || []).map((a) => {
             const gb = ((a.total_size || 0) / (1024 ** 3)).toFixed(1) + ' GB';
+            const count = a.movie_count ?? a.count ?? 0;
             return `
                 <tr>
                     <td>
-                        <img src="/poster/${a.sample_movie_id}" style="width:38px; height:38px; border-radius:50%; object-fit:cover; background:var(--bg-elevated);">
+                        <img src="/poster/${encodeURIComponent(a.sample_movie_id || '')}" loading="lazy" decoding="async" style="width:38px; height:38px; border-radius:50%; object-fit:cover; background:var(--bg-elevated);" alt="">
                     </td>
                     <td style="font-weight:600; color:#fff;">${escapeHtml(a.actress)}</td>
-                    <td>${a.count} เรื่อง</td>
-                    <td>${gb}</td>
+                    <td>${Number(count) || 0} เรื่อง</td>
+                    <td>${escapeHtml(gb)}</td>
                     <td style="text-align:right;">
-                        <button class="btn btn-sm" onclick="promptRenameActress('${escapeJs(a.actress)}')">เปลี่ยนชื่อ / รวมชื่อ</button>
+                        <button type="button" class="btn btn-sm" onclick="promptRenameActress('${escapeJs(a.actress)}')">เปลี่ยนชื่อ / รวมชื่อ</button>
                     </td>
                 </tr>
             `;
@@ -802,10 +949,12 @@ async function promptRenameActress(oldName) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ old_name: oldName, new_name: newName.trim() })
         });
-        const data = await res.json();
+        const data = await safeJson(res);
         if (data.success) {
             showAdminToast(`เปลี่ยนชื่อสำเร็จ (${data.affected} เรื่อง)`);
             loadAdminActresses();
+        } else {
+            showAdminToast(data.error || 'เปลี่ยนชื่อไม่สำเร็จ', true);
         }
     } catch (e) {
         showAdminToast(e.message, true);
@@ -813,7 +962,7 @@ async function promptRenameActress(oldName) {
 }
 
 function showAdminToast(msg, isError = false) {
-    let toast = document.getElementById('adm-toast');
+    let toast = $id('adm-toast');
     if (!toast) {
         toast = document.createElement('div');
         toast.id = 'adm-toast';
@@ -821,49 +970,50 @@ function showAdminToast(msg, isError = false) {
             position: fixed;
             bottom: 24px;
             right: 24px;
-            z-index: 999;
-            padding: 10px 16px;
-            border-radius: 8px;
-            background: #171a24;
-            color: #f1f5f9;
-            border: 1px solid #2e3446;
-            box-shadow: 0 10px 30px rgba(0,0,0,0.6);
+            z-index: 1200;
+            padding: 11px 16px;
+            border-radius: 14px;
+            background: rgba(24, 26, 36, 0.88);
+            backdrop-filter: saturate(180%) blur(20px);
+            -webkit-backdrop-filter: saturate(180%) blur(20px);
+            color: #f8fafc;
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
             font-size: 13px;
             font-weight: 500;
+            max-width: min(360px, calc(100vw - 32px));
+            opacity: 0;
+            transform: translateY(10px);
+            transition: opacity 0.22s ease, transform 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+            pointer-events: none;
         `;
         document.body.appendChild(toast);
     }
-    toast.style.borderLeft = isError ? '3px solid #e11d48' : '3px solid #10b981';
+    toast.style.bottom = window.innerWidth <= 768 ? '78px' : '24px';
+    toast.style.borderLeft = isError ? '3px solid #f43f5e' : '3px solid #10b981';
     toast.innerText = msg;
     toast.style.display = 'block';
+    requestAnimationFrame(() => {
+        toast.style.opacity = '1';
+        toast.style.transform = 'translateY(0)';
+    });
+
     clearTimeout(toast.hideTimer);
-    toast.hideTimer = setTimeout(() => { toast.style.display = 'none'; }, 3500);
-}
-
-function escapeHtml(str) {
-    if (!str) return '';
-    return String(str).replace(/[&<>'"]/g, 
-        tag => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' }[tag] || tag)
-    );
-}
-
-function escapeJs(str) {
-    if (!str) return '';
-    return String(str)
-        .replace(/\\/g, '\\\\')
-        .replace(/'/g, "\\'")
-        .replace(/"/g, '&quot;')
-        .replace(/\r/g, '\\r')
-        .replace(/\n/g, '\\n');
+    clearTimeout(toast.cleanupTimer);
+    toast.hideTimer = setTimeout(() => {
+        toast.style.opacity = '0';
+        toast.style.transform = 'translateY(8px)';
+        toast.cleanupTimer = setTimeout(() => {
+            toast.style.display = 'none';
+        }, 260);
+    }, 3400);
 }
 
 // ==================== JAV METADATA BATCH FETCHER ====================
 
-let metadataPollTimer = null;
-
 async function startBatchMetadataFetch() {
-    const btn = document.getElementById('btn-batch-fetch');
-    const stopBtn = document.getElementById('btn-stop-meta-fetch');
+    const btn = $id('btn-batch-fetch');
+    const stopBtn = $id('btn-stop-meta-fetch');
     if (btn) btn.disabled = true;
     try {
         const res = await fetch('/api/admin/metadata/batch-fetch', {
@@ -898,18 +1048,20 @@ async function stopBatchMetadataFetch() {
 }
 
 async function pollMetadataStatus() {
+    if (document.hidden || metadataPollInFlight) return;
+    metadataPollInFlight = true;
     try {
         const res = await fetch('/api/admin/metadata/status');
         const d = await safeJson(res);
 
-        const badge = document.getElementById('meta-fetch-status-badge');
-        const stateEl = document.getElementById('meta-task-state');
-        const countEl = document.getElementById('meta-fetched-count');
-        const pctEl = document.getElementById('meta-progress-pct');
-        const barEl = document.getElementById('meta-progress-bar');
-        const btn = document.getElementById('btn-batch-fetch');
-        const stopBtn = document.getElementById('btn-stop-meta-fetch');
-        const term = document.getElementById('meta-log-terminal');
+        const badge = $id('meta-fetch-status-badge');
+        const stateEl = $id('meta-task-state');
+        const countEl = $id('meta-fetched-count');
+        const pctEl = $id('meta-progress-pct');
+        const barEl = $id('meta-progress-bar');
+        const btn = $id('btn-batch-fetch');
+        const stopBtn = $id('btn-stop-meta-fetch');
+        const term = $id('meta-log-terminal');
 
         const isRunning = Boolean(d.is_fetching || d.running);
         const processed = d.current !== undefined ? d.current : (d.processed || 0);
@@ -939,21 +1091,24 @@ async function pollMetadataStatus() {
         if (barEl) barEl.style.width = `${pct}%`;
 
         if (term && Array.isArray(d.logs) && d.logs.length > 0) {
-            term.innerHTML = d.logs.map(line => `<div>${escapeHtml(line)}</div>`).join('');
+            term.innerHTML = d.logs.map((line) => `<div>${escapeHtml(line)}</div>`).join('');
             term.scrollTop = term.scrollHeight;
         }
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+        metadataPollInFlight = false;
+    }
 }
 
 // ==================== HEALTH AUDIT (DUPLICATE & CORRUPT CHECKER) ====================
 
 async function runHealthAudit() {
-    const dupCountEl = document.getElementById('audit-dup-count');
-    const zeroCountEl = document.getElementById('audit-zero-count');
-    const noActressEl = document.getElementById('audit-no-actress-count');
-    const resultsBlock = document.getElementById('health-audit-results');
-    const dupTbody = document.getElementById('audit-dup-tbody');
-    const zeroTbody = document.getElementById('audit-zero-tbody');
+    const dupCountEl = $id('audit-dup-count');
+    const zeroCountEl = $id('audit-zero-count');
+    const noActressEl = $id('audit-no-actress-count');
+    const resultsBlock = $id('health-audit-results');
+    const dupTbody = $id('audit-dup-tbody');
+    const zeroTbody = $id('audit-zero-tbody');
 
     if (dupCountEl) dupCountEl.innerText = 'กำลังสแกน...';
     if (zeroCountEl) zeroCountEl.innerText = 'กำลังสแกน...';
@@ -961,11 +1116,10 @@ async function runHealthAudit() {
     try {
         const res = await fetch('/api/admin/tools/health-check');
         const data = await safeJson(res);
-        if (noActressEl) noActressEl.innerText = `${data.missing_actress_count} เรื่อง`;
 
-        if (dupCountEl) dupCountEl.innerText = `${data.duplicate_codes_count} รหัส`;
-        if (zeroCountEl) zeroCountEl.innerText = `${data.zero_size_count} ไฟล์`;
-        if (noActressEl) noActressEl.innerText = `${data.missing_actress_count} เรื่อง`;
+        if (dupCountEl) dupCountEl.innerText = `${data.duplicate_codes_count || 0} รหัส`;
+        if (zeroCountEl) zeroCountEl.innerText = `${data.zero_size_count || 0} ไฟล์`;
+        if (noActressEl) noActressEl.innerText = `${data.missing_actress_count || 0} เรื่อง`;
 
         if (resultsBlock) resultsBlock.style.display = 'block';
 
@@ -973,7 +1127,7 @@ async function runHealthAudit() {
             if (!data.duplicates || data.duplicates.length === 0) {
                 dupTbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:16px; color:var(--text-muted);">✓ ไม่พบรหัสภาพยนตร์ที่ซ้ำซ้อนใน NAS</td></tr>';
             } else {
-                dupTbody.innerHTML = data.duplicates.map(d => {
+                dupTbody.innerHTML = data.duplicates.map((d) => {
                     const itemsHtml = Array.isArray(d.items) && d.items.length > 0
                         ? d.items.map((item, idx) => `
                             <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:4px 0; ${idx > 0 ? 'border-top:1px dashed var(--border-subtle);' : ''}">
@@ -983,20 +1137,20 @@ async function runHealthAudit() {
                                     <span style="font-size:11.5px; color:var(--text-primary); word-break:break-all;">${escapeHtml(item.file_name)}</span>
                                 </div>
                                 <div style="display:flex; gap:4px; flex-shrink:0;">
-                                    <button class="btn btn-sm" style="height:24px; padding:0 8px; font-size:11px; color:var(--warning);" onclick="auditHideOrDeleteMovie('${item.id}', 'hide')">ซ่อน</button>
-                                    <button class="btn btn-sm" style="height:24px; padding:0 8px; font-size:11px; color:var(--accent);" onclick="auditHideOrDeleteMovie('${item.id}', 'delete')">ลบ DB</button>
+                                    <button type="button" class="btn btn-sm" style="height:24px; padding:0 8px; font-size:11px; color:var(--warning);" onclick="auditHideOrDeleteMovie('${escapeJs(item.id)}', 'hide')">ซ่อน</button>
+                                    <button type="button" class="btn btn-sm" style="height:24px; padding:0 8px; font-size:11px; color:var(--accent);" onclick="auditHideOrDeleteMovie('${escapeJs(item.id)}', 'delete')">ลบ DB</button>
                                 </div>
                             </div>
                         `).join('')
                         : escapeHtml(d.files || '-');
 
                     return `
-                    <tr>
-                        <td><strong style="color:var(--accent); font-family:'JetBrains Mono',monospace;">${escapeHtml(d.code)}</strong></td>
-                        <td><span class="tag tag-sub">${d.file_count} ไฟล์</span></td>
-                        <td style="font-size:12px; font-family:'JetBrains Mono',monospace;">${escapeHtml(d.sizes || '-')}</td>
-                        <td style="font-size:11.5px; color:var(--text-secondary);">${itemsHtml}</td>
-                    </tr>`;
+                        <tr>
+                            <td><strong style="color:var(--accent); font-family:'JetBrains Mono',monospace;">${escapeHtml(d.code)}</strong></td>
+                            <td><span class="tag tag-sub">${Number(d.file_count) || 0} ไฟล์</span></td>
+                            <td style="font-size:12px; font-family:'JetBrains Mono',monospace;">${escapeHtml(d.sizes || '-')}</td>
+                            <td style="font-size:11.5px; color:var(--text-secondary);">${itemsHtml}</td>
+                        </tr>`;
                 }).join('');
             }
         }
@@ -1005,12 +1159,12 @@ async function runHealthAudit() {
             if (!data.zero_size_files || data.zero_size_files.length === 0) {
                 zeroTbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:16px; color:var(--text-muted);">✓ ไม่พบไฟล์ 0 ไบต์ หรือไฟล์เสียในระบบ</td></tr>';
             } else {
-                zeroTbody.innerHTML = data.zero_size_files.map(z => `
+                zeroTbody.innerHTML = data.zero_size_files.map((z) => `
                     <tr>
                         <td>${escapeHtml(z.code || '-')}</td>
                         <td style="font-weight:600; font-size:12px;">${escapeHtml(z.file_name)}</td>
                         <td style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(z.rel_path)}</td>
-                        <td style="color:var(--accent); font-weight:700;">${z.size_fmt || '0 B'}</td>
+                        <td style="color:var(--accent); font-weight:700;">${escapeHtml(z.size_fmt || '0 B')}</td>
                     </tr>
                 `).join('');
             }
@@ -1028,13 +1182,14 @@ async function auditHideOrDeleteMovie(movieId, action) {
     const label = action === 'delete' ? 'ลบรายการนี้ออกจากฐานข้อมูล' : 'ซ่อนรายการนี้จากหน้าเว็บ';
     if (!confirm(`ยืนยันการ${label}? (ไฟล์ต้นฉบับบน NAS ยังอยู่ครบ)`)) return;
     try {
+        const safeId = encodeURIComponent(movieId);
         if (action === 'delete') {
-            const res = await fetch(`/api/admin/movie/${movieId}`, { method: 'DELETE' });
+            const res = await fetch(`/api/admin/movie/${safeId}`, { method: 'DELETE' });
             const data = await safeJson(res);
             if (!data.success) throw new Error(data.error || 'ลบไม่สำเร็จ');
             showAdminToast('ลบรายการซ้ำออกจากฐานข้อมูลแล้ว');
         } else {
-            const res = await fetch(`/api/admin/movie/${movieId}`, {
+            const res = await fetch(`/api/admin/movie/${safeId}`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ is_hidden: 1 })
@@ -1050,7 +1205,7 @@ async function auditHideOrDeleteMovie(movieId, action) {
 }
 
 async function importUserBackupJson(inputEl) {
-    const file = inputEl.files && inputEl.files[0];
+    const file = inputEl && inputEl.files && inputEl.files[0];
     if (!file) return;
     try {
         const text = await file.text();
@@ -1074,7 +1229,7 @@ async function importUserBackupJson(inputEl) {
 }
 
 async function loadPrivacyPinStatus() {
-    const badge = document.getElementById('pin-status-badge');
+    const badge = $id('pin-status-badge');
     if (!badge) return;
     try {
         const res = await fetch('/api/admin/privacy-pin');
@@ -1090,7 +1245,7 @@ async function loadPrivacyPinStatus() {
 }
 
 async function saveViewerPin() {
-    const input = document.getElementById('adm-viewer-pin-input');
+    const input = $id('adm-viewer-pin-input');
     const pin = (input ? input.value : '').trim();
     if (!pin) {
         showAdminToast('กรุณากรอก PIN 4-8 หลัก หรือกดปุ่มปิดล็อก', true);
@@ -1104,7 +1259,7 @@ async function saveViewerPin() {
         });
         const data = await safeJson(res);
         if (data.success) {
-            showAdminToast(data.message);
+            showAdminToast(data.message || 'บันทึก PIN สำเร็จ');
             if (input) input.value = '';
             loadPrivacyPinStatus();
         } else {
@@ -1124,8 +1279,10 @@ async function clearViewerPin() {
         });
         const data = await safeJson(res);
         if (data.success) {
-            showAdminToast(data.message);
+            showAdminToast(data.message || 'ปิดล็อก PIN เรียบร้อยแล้ว');
             loadPrivacyPinStatus();
+        } else {
+            showAdminToast(data.error || 'ปิดล็อกไม่สำเร็จ', true);
         }
     } catch (e) {
         showAdminToast(e.message, true);
@@ -1134,17 +1291,8 @@ async function clearViewerPin() {
 
 // ==================== USERS, ROLES & SECURITY AUDIT LOG ====================
 
-function escHtmlAdm(str) {
-    return String(str == null ? '' : str)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
 async function loadAdminUsers() {
-    const tbody = document.getElementById('admin-users-tbody');
+    const tbody = $id('admin-users-tbody');
     if (!tbody) return;
     try {
         const res = await fetch('/api/admin/users');
@@ -1154,42 +1302,44 @@ async function loadAdminUsers() {
             tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; color:var(--text-muted);">ยังไม่มีผู้ใช้ในระบบ</td></tr>';
             return;
         }
-        tbody.innerHTML = data.users.map(u => {
+        tbody.innerHTML = data.users.map((u) => {
             const isAdm = u.role === 'admin';
             const active = Number(u.is_active) === 1;
             const nextRole = isAdm ? 'user' : 'admin';
+            const uid = Number(u.id) || 0;
+            const initial = (u.display_name || u.username || 'U').charAt(0).toUpperCase();
             return `
                 <tr>
-                    <td>#${u.id}</td>
+                    <td>#${uid}</td>
                     <td>
                         <div style="display:flex; align-items:center; gap:8px;">
-                            <span style="width:24px; height:24px; border-radius:50%; background:${escHtmlAdm(u.avatar_color || '#e11d48')}; color:#fff; display:inline-flex; align-items:center; justify-content:center; font-size:11px; font-weight:700;">
-                                ${escHtmlAdm((u.display_name || u.username || 'U')[0].toUpperCase())}
+                            <span style="width:24px; height:24px; border-radius:50%; background:${safeCssColor(u.avatar_color)}; color:#fff; display:inline-flex; align-items:center; justify-content:center; font-size:11px; font-weight:700;">
+                                ${escapeHtml(initial)}
                             </span>
-                            <strong>${escHtmlAdm(u.username)}</strong>
+                            <strong>${escapeHtml(u.username)}</strong>
                         </div>
                     </td>
-                    <td>${escHtmlAdm(u.display_name || '-')}</td>
+                    <td>${escapeHtml(u.display_name || '-')}</td>
                     <td>
                         <span class="tag" style="background:${isAdm ? 'rgba(229,9,20,0.2)' : 'rgba(14,165,233,0.18)'}; color:${isAdm ? '#ff6b6b' : '#38bdf8'};">
                             ${isAdm ? 'ADMIN' : 'USER'}
                         </span>
                     </td>
                     <td style="font-size:12px; color:var(--text-secondary);">
-                        โปรด ${u.fav_count || 0} • ดู ${u.hist_count || 0} • ลิสต์ ${u.playlist_count || 0}
+                        โปรด ${Number(u.fav_count) || 0} • ดู ${Number(u.hist_count) || 0} • ลิสต์ ${Number(u.playlist_count) || 0}
                     </td>
                     <td>
                         <span class="tag" style="background:${active ? 'rgba(16,185,129,0.18)' : 'rgba(239,68,68,0.18)'}; color:${active ? '#34d399' : '#f87171'};">
                             ${active ? 'ใช้งานปกติ' : 'ถูกระงับ'}
                         </span>
                     </td>
-                    <td style="font-size:12px; color:var(--text-muted);">${escHtmlAdm(u.last_login || '-')}</td>
+                    <td style="font-size:12px; color:var(--text-muted);">${escapeHtml(u.last_login || '-')}</td>
                     <td>
                         <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                            <button class="btn btn-sm" onclick="changeUserRole(${u.id}, '${nextRole}')">
+                            <button type="button" class="btn btn-sm" onclick="changeUserRole(${uid}, '${nextRole}')">
                                 ${isAdm ? 'ลดเป็น User' : 'ตั้งเป็น Admin'}
                             </button>
-                            <button class="btn btn-sm" onclick="toggleUserActive(${u.id})" style="color:${active ? '#f87171' : '#34d399'};">
+                            <button type="button" class="btn btn-sm" onclick="toggleUserActive(${uid})" style="color:${active ? '#f87171' : '#34d399'};">
                                 ${active ? 'ระงับ' : 'เปิดใช้'}
                             </button>
                         </div>
@@ -1198,13 +1348,13 @@ async function loadAdminUsers() {
             `;
         }).join('');
     } catch (e) {
-        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:#f87171;">${escHtmlAdm(e.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:#f87171;">${escapeHtml(e.message)}</td></tr>`;
     }
 }
 
 async function changeUserRole(uid, newRole) {
     try {
-        const res = await fetch(`/api/admin/users/${uid}/role`, {
+        const res = await fetch(`/api/admin/users/${encodeURIComponent(uid)}/role`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ role: newRole })
@@ -1224,7 +1374,7 @@ async function changeUserRole(uid, newRole) {
 
 async function toggleUserActive(uid) {
     try {
-        const res = await fetch(`/api/admin/users/${uid}/toggle-active`, { method: 'POST' });
+        const res = await fetch(`/api/admin/users/${encodeURIComponent(uid)}/toggle-active`, { method: 'POST' });
         const data = await safeJson(res);
         if (data.success) {
             showAdminToast(data.is_active ? 'เปิดใช้งานบัญชีแล้ว' : 'ระงับบัญชีแล้ว');
@@ -1239,7 +1389,7 @@ async function toggleUserActive(uid) {
 }
 
 async function loadSecurityAuditLogs() {
-    const tbody = document.getElementById('admin-audit-tbody');
+    const tbody = $id('admin-audit-tbody');
     if (!tbody) return;
     try {
         const res = await fetch('/api/admin/audit-logs?limit=50');
@@ -1249,16 +1399,16 @@ async function loadSecurityAuditLogs() {
             tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted);">ยังไม่มีบันทึกเหตุการณ์</td></tr>';
             return;
         }
-        tbody.innerHTML = data.logs.map(l => `
+        tbody.innerHTML = data.logs.map((l) => `
             <tr>
-                <td style="font-size:12px; white-space:nowrap;">${escHtmlAdm(l.created_at || '-')}</td>
-                <td><span class="tag">${escHtmlAdm(l.event_type || '-')}</span></td>
-                <td>${escHtmlAdm(l.username || '-')}</td>
-                <td style="font-family:'JetBrains Mono',monospace; font-size:12px;">${escHtmlAdm(l.ip_address || '-')}</td>
-                <td style="font-size:12px; color:var(--text-secondary);">${escHtmlAdm(l.detail || '-')}</td>
+                <td style="font-size:12px; white-space:nowrap;">${escapeHtml(l.created_at || '-')}</td>
+                <td><span class="tag">${escapeHtml(l.event_type || '-')}</span></td>
+                <td>${escapeHtml(l.username || '-')}</td>
+                <td style="font-family:'JetBrains Mono',monospace; font-size:12px;">${escapeHtml(l.ip_address || '-')}</td>
+                <td style="font-size:12px; color:var(--text-secondary);">${escapeHtml(l.detail || '-')}</td>
             </tr>
         `).join('');
     } catch (e) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#f87171;">${escHtmlAdm(e.message)}</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:#f87171;">${escapeHtml(e.message)}</td></tr>`;
     }
 }

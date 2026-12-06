@@ -9,6 +9,7 @@
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="apple-touch-icon" href="/static/icons/icon-192.svg">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=Inter:wght@400;600;700;800&display=swap" rel="stylesheet">
@@ -26,28 +27,35 @@
         .pin-card {
             width: 100%;
             max-width: 360px;
-            background: rgba(17, 19, 26, 0.9);
-            backdrop-filter: blur(24px);
-            -webkit-backdrop-filter: blur(24px);
+            background: rgba(20, 22, 30, 0.8);
+            backdrop-filter: saturate(180%) blur(24px);
+            -webkit-backdrop-filter: saturate(180%) blur(24px);
             border: 1px solid rgba(255, 255, 255, 0.12);
-            border-radius: var(--radius-lg);
-            padding: 28px 22px;
-            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
+            border-radius: 22px;
+            padding: 30px 24px;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.08);
             text-align: center;
+        }
+        @media screen and (max-width: 380px) {
+            .pin-card {
+                padding: 24px 18px;
+                border-radius: 18px;
+            }
         }
         .pin-input {
             width: 100%;
-            height: 48px;
+            height: 50px;
             text-align: center;
             font-size: 22px;
             letter-spacing: 8px;
             font-weight: 700;
-            background: var(--bg-body);
-            border: 1px solid var(--border-focus);
-            border-radius: var(--radius-md);
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 14px;
             color: #fff;
-            margin: 16px 0 12px;
+            margin: 18px 0 12px;
             outline: none;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
         }
         .pin-input:focus {
             border-color: var(--accent);
@@ -62,15 +70,15 @@
     </style>
 </head>
 <body>
-    <div class="pin-wrap">
+    <main class="pin-wrap">
         <div class="pin-card">
-            <div class="brand-mark" style="margin:0 auto 12px; width:44px; height:44px; font-size:15px;">🔒</div>
+            <div class="brand-mark" style="margin:0 auto 12px; width:46px; height:46px; font-size:16px; border-radius:14px;" aria-hidden="true">🔒</div>
             <h1 style="font-size:18px; font-weight:700; color:#fff; margin-bottom:4px;">โหมดความเป็นส่วนตัว</h1>
             <p style="font-size:12.5px; color:var(--text-muted);">กรุณากรอกรหัส PIN เพื่อเข้าสู่คลังภาพยนตร์</p>
             <form onsubmit="submitPinUnlock(event)">
-                <input id="pin-code-input" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="••••" autocomplete="off" autofocus required>
-                <div id="pin-error" class="pin-error"></div>
-                <button id="pin-submit-btn" type="submit" class="btn btn-primary" style="width:100%; height:42px; justify-content:center; font-size:14px;">
+                <input id="pin-code-input" class="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="••••" aria-label="รหัส PIN" autocomplete="off" autofocus required>
+                <div id="pin-error" class="pin-error" role="alert"></div>
+                <button id="pin-submit-btn" type="submit" class="btn btn-primary" style="width:100%; height:44px; justify-content:center; font-size:14px;">
                     <span>ปลดล็อกเข้าใช้งาน</span>
                 </button>
             </form>
@@ -78,7 +86,7 @@
                 <a href="/login" style="color:var(--text-muted); text-decoration:none;">เข้าสู่ระบบแอดมิน →</a>
             </div>
         </div>
-    </div>
+    </main>
     <script>
         (function() {
             document.addEventListener('gesturestart', e => e.preventDefault(), { passive: false });
