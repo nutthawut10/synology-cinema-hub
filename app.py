@@ -380,7 +380,7 @@ def get_movie_variants(cursor, movie_code, current_id):
 
 @app.route('/')
 def index():
-    cfg = nas_manager.get_config()
+    cfg = nas_manager.get_safe_config()
     return render_template('index.html', synology_url=nas_manager.get_base_url(cfg), nas_cfg=cfg)
 
 @app.route('/manifest.json')
@@ -637,6 +637,49 @@ def api_auth_profile():
             session['avatar_color'] = avatar_color
     return jsonify({"success": True, "display_name": session.get('display_name'), "avatar_color": session.get('avatar_color')})
 
+@app.route('/api/auth/change-password', methods=['POST'])
+def api_auth_change_password():
+    if not is_logged_in():
+        return jsonify({"success": False, "error": "กรุณาเข้าสู่ระบบก่อน"}), 401
+    wait_sec = _check_rate_limit('change_password')
+    if wait_sec > 0:
+        return jsonify({"success": False, "error": f"ลองผิดพลาดหลายครั้ง กรุณารอ {wait_sec} วินาทีแล้วลองใหม่"}), 429
+
+    data = request.get_json(silent=True) or {}
+    current_password = str(data.get('current_password') or '')
+    new_password = str(data.get('new_password') or '')
+
+    if not current_password or not new_password:
+        return jsonify({"success": False, "error": "กรุณากรอกรหัสผ่านปัจจุบันและรหัสผ่านใหม่"}), 400
+    if len(new_password) < 6 or len(new_password) > 128:
+        return jsonify({"success": False, "error": "รหัสผ่านใหม่ต้องมีความยาว 6-128 ตัวอักษร"}), 400
+    if current_password == new_password:
+        return jsonify({"success": False, "error": "รหัสผ่านใหม่ต้องไม่ซ้ำกับรหัสผ่านปัจจุบัน"}), 400
+
+    uid = get_current_user_id()
+    with get_db() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, username, password_hash FROM users WHERE id = ?", (uid,))
+        user = cursor.fetchone()
+        if not user:
+            return jsonify({"success": False, "error": "ไม่พบข้อมูลผู้ใช้"}), 404
+        try:
+            valid = check_password_hash(user['password_hash'] or '', current_password)
+        except Exception:
+            valid = False
+        if not valid:
+            _record_auth_failure('change_password')
+            log_security_event('PASSWORD_CHANGE_FAILED', user['username'], 'invalid current password')
+            return jsonify({"success": False, "error": "รหัสผ่านปัจจุบันไม่ถูกต้อง"}), 400
+
+        new_hash = generate_password_hash(new_password)
+        cursor.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, uid))
+        uname = user['username']
+
+    _reset_auth_failures('change_password')
+    log_security_event('PASSWORD_CHANGED', uname, f"user_id={uid}")
+    return jsonify({"success": True, "message": "เปลี่ยนรหัสผ่านเรียบร้อยแล้ว"})
+
 @app.route('/api/admin/users', methods=['GET'])
 @admin_required
 def api_admin_users():
@@ -728,7 +771,7 @@ def _invalidate_viewer_pin_cache():
 @app.before_request
 def check_viewer_privacy_pin():
     path = request.path or '/'
-    exempt_prefixes = ('/static/', '/pin', '/login', '/logout', '/admin', '/api/auth/', '/api/privacy/', '/manifest.json', '/sw.js')
+    exempt_prefixes = ('/static/', '/pin', '/login', '/logout', '/admin', '/api/auth/', '/api/privacy/', '/api/health', '/manifest.json', '/sw.js')
     if path.startswith(exempt_prefixes):
         return None
     pin = _get_viewer_pin()
@@ -787,11 +830,136 @@ def api_admin_privacy_pin():
 @app.route('/admin')
 @admin_required
 def admin_page():
-    cfg = nas_manager.get_config()
+    cfg = nas_manager.get_safe_config()
     return render_template('admin.html', synology_url=nas_manager.get_base_url(cfg), nas_cfg=cfg)
 
 
-# ==================== NAS & STATS API ====================
+# ==================== HEALTH, NAS & STATS API ====================
+
+@app.route('/api/health')
+def api_health():
+    conn = None
+    try:
+        conn = get_db()
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) as total FROM movies WHERE COALESCE(is_hidden, 0) = 0")
+        m_row = cursor.fetchone() or {}
+        total_movies = int(m_row.get('total') or 0)
+        migrations_version = 0
+        try:
+            cursor.execute("SELECT COALESCE(MAX(version), 0) as ver FROM schema_migrations")
+            v_row = cursor.fetchone() or {}
+            migrations_version = int(v_row.get('ver') or 0)
+        except Exception:
+            migrations_version = 0
+        return jsonify({
+            "status": "ok",
+            "db": "ok",
+            "total_movies": total_movies,
+            "migrations_version": migrations_version
+        })
+    except Exception:
+        return jsonify({
+            "status": "error",
+            "db": "error",
+            "total_movies": 0,
+            "migrations_version": 0
+        }), 503
+    finally:
+        if conn:
+            conn.close()
+
+@app.route('/api/search/suggest')
+def api_search_suggest():
+    q = (request.args.get('q') or '').strip()[:100]
+    uid = get_current_user_id()
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        if q:
+            escaped_q = q.replace('!', '!!').replace('%', '!%').replace('_', '!_')
+            like_q = f"%{escaped_q}%"
+            prefix_q = f"{escaped_q}%"
+
+            cursor.execute("""
+            SELECT id, code, title, actress, quality
+            FROM movies
+            WHERE COALESCE(is_hidden, 0) = 0
+              AND (code LIKE ? ESCAPE '!' OR title LIKE ? ESCAPE '!' OR actress LIKE ? ESCAPE '!' OR tags LIKE ? ESCAPE '!')
+            ORDER BY
+              CASE
+                WHEN code LIKE ? ESCAPE '!' THEN 0
+                WHEN actress LIKE ? ESCAPE '!' THEN 1
+                ELSE 2
+              END,
+              COALESCE(views, 0) DESC,
+              COALESCE(file_mtime, 0) DESC
+            LIMIT 6
+            """, (like_q, like_q, like_q, like_q, prefix_q, prefix_q))
+            movies = [dict(r) for r in cursor.fetchall()]
+
+            cursor.execute("""
+            SELECT m.actress as name, COUNT(m.id) as count
+            FROM movies m
+            LEFT JOIN actress_profiles ap ON m.actress = ap.name
+            WHERE COALESCE(m.is_hidden, 0) = 0
+              AND m.actress IS NOT NULL AND m.actress != '' AND m.actress != 'Unknown Actress'
+              AND (m.actress LIKE ? ESCAPE '!' OR ap.jp_name LIKE ? ESCAPE '!')
+            GROUP BY m.actress
+            ORDER BY
+              CASE WHEN m.actress LIKE ? ESCAPE '!' THEN 0 ELSE 1 END,
+              count DESC
+            LIMIT 4
+            """, (like_q, like_q, prefix_q))
+            actresses = [{"name": r["name"], "count": int(r["count"] or 0)} for r in cursor.fetchall()]
+
+            cursor.execute("""
+            SELECT id, title
+            FROM playlists
+            WHERE user_id = ? AND (title LIKE ? ESCAPE '!' OR description LIKE ? ESCAPE '!')
+            ORDER BY updated_at DESC
+            LIMIT 4
+            """, (uid, like_q, like_q))
+            playlists = [dict(r) for r in cursor.fetchall()]
+        else:
+            cursor.execute("""
+            SELECT id, code, title, actress, quality
+            FROM movies
+            WHERE COALESCE(is_hidden, 0) = 0
+            ORDER BY COALESCE(views, 0) DESC, COALESCE(file_mtime, 0) DESC
+            LIMIT 6
+            """)
+            movies = [dict(r) for r in cursor.fetchall()]
+
+            cursor.execute("""
+            SELECT actress as name, COUNT(id) as count
+            FROM movies
+            WHERE COALESCE(is_hidden, 0) = 0
+              AND actress IS NOT NULL AND actress != '' AND actress != 'Unknown Actress'
+            GROUP BY actress
+            ORDER BY count DESC
+            LIMIT 4
+            """)
+            actresses = [{"name": r["name"], "count": int(r["count"] or 0)} for r in cursor.fetchall()]
+
+            cursor.execute("""
+            SELECT id, title
+            FROM playlists
+            WHERE user_id = ?
+            ORDER BY updated_at DESC
+            LIMIT 4
+            """, (uid,))
+            playlists = [dict(r) for r in cursor.fetchall()]
+    finally:
+        conn.close()
+
+    return jsonify({
+        "query": q,
+        "movies": movies,
+        "actresses": actresses,
+        "playlists": playlists
+    })
 
 @app.route('/api/nas-status')
 def api_nas_status():
@@ -2205,13 +2373,13 @@ def api_admin_health_check():
 @admin_required
 def api_admin_nas_config():
     if request.method == 'GET':
-        cfg = nas_manager.get_config()
+        cfg = nas_manager.get_safe_config()
         status = nas_manager.check_status()
         return jsonify({"config": cfg, "status": status})
     else:
         data = request.get_json(silent=True) or {}
         nas_manager.save_config(data)
-        return jsonify({"success": True, "config": nas_manager.get_config(), "status": nas_manager.check_status()})
+        return jsonify({"success": True, "config": nas_manager.get_safe_config(), "status": nas_manager.check_status()})
 
 @app.route('/api/admin/nas-test', methods=['POST'])
 @admin_required
@@ -2220,10 +2388,19 @@ def api_admin_nas_test():
     Test Synology DSM WebAPI credentials & list shared folders
     """
     data = request.get_json(silent=True) or {}
-    otp_code = (data.pop('otp_code', None) or '').strip() or None
+    otp_code = str(data.pop('otp_code', None) or '').strip() or None
     cfg = nas_manager.get_config()
-    cfg.update({k: v for k, v in data.items() if v is not None})
+    for k, v in data.items():
+        if v is None:
+            continue
+        if k in ("nas_password", "nas_device_id"):
+            s = str(v).strip()
+            if not s or (set(s) <= {"•", "*"}):
+                continue
+        cfg[k] = v
     result = nas_manager.list_webapi_shares(cfg, otp_code=otp_code)
+    if isinstance(result, dict) and "has_device_id" not in result:
+        result["has_device_id"] = bool(nas_manager.get_config().get("nas_device_id"))
     return jsonify(result)
 
 @app.route('/api/admin/nas-browse')

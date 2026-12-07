@@ -4,6 +4,7 @@ import shutil
 import threading
 import urllib.request
 import urllib.parse
+import urllib.error
 import json
 import ssl
 from database import get_setting, set_setting
@@ -11,6 +12,12 @@ from config import NAS_MEDIA_PATH, NAS_MEDIA_PATH_UNC
 
 _VALID_MODES = {"auto", "local", "synology_api"}
 _VALID_PROTOCOLS = {"http", "https"}
+_MASKED_SECRET = "••••••••"
+
+
+def _is_masked_or_empty(val):
+    s = str(val or "").strip()
+    return (not s) or (set(s) <= {"•", "*"})
 
 
 def _make_ssl_context():
@@ -58,6 +65,17 @@ class SynologyNASManager:
             "auto_scan_startup": get_setting("auto_scan_startup", "1") == "1",
         }
 
+    def get_safe_config(self):
+        cfg = self.get_config()
+        has_password = bool(cfg.get("nas_password"))
+        has_device_id = bool(cfg.get("nas_device_id"))
+        safe = dict(cfg)
+        safe["nas_password"] = _MASKED_SECRET if has_password else ""
+        safe["nas_device_id"] = _MASKED_SECRET if has_device_id else ""
+        safe["has_password"] = has_password
+        safe["has_device_id"] = has_device_id
+        return safe
+
     def save_config(self, data):
         if not isinstance(data, dict):
             return
@@ -68,6 +86,8 @@ class SynologyNASManager:
         ]
         for k in keys:
             if k not in data:
+                continue
+            if k in ("nas_password", "nas_device_id") and _is_masked_or_empty(data[k]):
                 continue
             if k == "auto_scan_startup":
                 val = "1" if data[k] else "0"
@@ -193,6 +213,7 @@ class SynologyNASManager:
             "media_path": active_path,
             "share_path": cfg["nas_share_path"],
             "has_credentials": bool(cfg["nas_username"] and cfg["nas_password"]),
+            "has_device_id": bool(cfg.get("nas_device_id")),
             "storage": storage
         }
 
@@ -297,8 +318,12 @@ class SynologyNASManager:
             NAS_MEDIA_PATH.replace("\\", "/").rstrip("/"),
             NAS_MEDIA_PATH_UNC.replace("\\", "/").rstrip("/"),
         ]
+        norm_lower = norm.lower()
         for prefix in candidates:
-            if prefix and norm.lower().startswith(prefix.lower()):
+            if not prefix:
+                continue
+            prefix_lower = prefix.lower()
+            if norm_lower == prefix_lower or norm_lower.startswith(prefix_lower + "/"):
                 rel = norm[len(prefix):].lstrip("/")
                 return f"{share_root}/{rel}" if rel else share_root
         return None
@@ -332,6 +357,12 @@ class SynologyNASManager:
         req = urllib.request.Request(url, headers=headers)
         try:
             upstream = urllib.request.urlopen(req, timeout=30, context=_make_ssl_context())
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                with self._lock:
+                    self._sid = None
+                    self._last_login = 0
+            return Response(f"NAS WebAPI stream error: {e}", status=502)
         except Exception as e:
             return Response(f"NAS WebAPI stream error: {e}", status=502)
 
@@ -415,6 +446,7 @@ class SynologyNASManager:
                 shares = res.get("data", {}).get("shares", [])
                 return {
                     "success": True,
+                    "has_device_id": bool(auth.get("did") or cfg.get("nas_device_id")),
                     "shares": [{"name": s.get("name"), "path": s.get("path")} for s in shares]
                 }
             return {"success": False, "error": f"ไม่สามารถดึงรายชื่อ Share Folder ได้ (Code: {res.get('error', {}).get('code')})"}

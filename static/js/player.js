@@ -73,6 +73,8 @@ document.addEventListener('DOMContentLoaded', () => {
         navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
     }
 
+    initScrollTopButton();
+
     video = $id('cinema-video');
     if (!video) return;
     movieId = video.dataset.movieId;
@@ -2692,4 +2694,28 @@ function initMobileSwipeGestures() {
     };
     stage.addEventListener('touchend', resetSwipe, { passive: true });
     stage.addEventListener('touchcancel', resetSwipe, { passive: true });
+}
+
+// ==================== BACK-TO-TOP SMOOTH SCROLL ====================
+
+function scrollToTopSmooth() {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function initScrollTopButton() {
+    const btn = $id('btn-scroll-top');
+    if (!btn) return;
+    let ticking = false;
+    const updateVisibility = () => {
+        ticking = false;
+        const y = window.scrollY || document.documentElement.scrollTop || 0;
+        btn.classList.toggle('visible', y > 360);
+    };
+    window.addEventListener('scroll', () => {
+        if (!ticking) {
+            ticking = true;
+            requestAnimationFrame(updateVisibility);
+        }
+    }, { passive: true });
+    updateVisibility();
 }

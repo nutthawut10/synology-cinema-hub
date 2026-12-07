@@ -699,11 +699,24 @@ function browseNasUp() {
 
 // ==================== TAB 4: NAS CONNECTION CONFIG ====================
 
+function updateNasDeviceTokenBadge(hasToken) {
+    const badge = $id('nas-device-token-badge');
+    if (!badge) return;
+    if (hasToken) {
+        badge.style.display = 'inline-flex';
+        badge.className = 'tag tag-sub';
+        badge.innerText = '✓ ผูก 2FA Device Token แล้ว';
+    } else {
+        badge.style.display = 'none';
+    }
+}
+
 async function loadNasConfig() {
     try {
         const res = await fetch('/api/admin/nas-config');
         const data = await safeJson(res);
         const cfg = data.config || {};
+        const status = data.status || {};
 
         setVal('cfg-nas-mode', cfg.nas_mode || 'auto');
         setVal('cfg-nas-protocol', cfg.nas_protocol || 'http');
@@ -714,6 +727,9 @@ async function loadNasConfig() {
         setVal('cfg-nas-username', cfg.nas_username || '');
         setVal('cfg-nas-password', cfg.nas_password || '');
         setVal('cfg-nas-share-path', cfg.nas_share_path || '/Share File/Bittorrent/Movie/Japan');
+
+        const hasDeviceId = Boolean(status.has_device_id || cfg.has_device_id);
+        updateNasDeviceTokenBadge(hasDeviceId);
     } catch (e) {}
 }
 
@@ -756,6 +772,9 @@ async function testSynologyWebApi() {
         resultBox.innerText = 'กำลังเชื่อมต่อกับ Synology DSM WebAPI...';
     }
 
+    const otpEl = $id('cfg-nas-otp');
+    const otpCode = otpEl ? otpEl.value.trim() : '';
+
     const payload = {
         nas_protocol: ($id('cfg-nas-protocol') || {}).value || 'http',
         nas_host: (($id('cfg-nas-host') || {}).value || '').trim(),
@@ -763,6 +782,9 @@ async function testSynologyWebApi() {
         nas_username: (($id('cfg-nas-username') || {}).value || '').trim(),
         nas_password: ($id('cfg-nas-password') || {}).value || ''
     };
+    if (otpCode) {
+        payload.otp_code = otpCode;
+    }
 
     try {
         const res = await fetch('/api/admin/nas-test', {
@@ -771,12 +793,17 @@ async function testSynologyWebApi() {
             body: JSON.stringify(payload)
         });
         const data = await safeJson(res);
-        if (!resultBox) return;
         if (data.success) {
-            const shareNames = (data.shares || []).map((s) => s.path).join(', ');
-            resultBox.style.color = 'var(--success)';
-            resultBox.innerText = `เชื่อมต่อสำเร็จ! พบ Shared Folders บน NAS: ${shareNames}`;
-        } else {
+            if (otpEl) otpEl.value = '';
+            if (data.has_device_id || (data.status && data.status.has_device_id) || otpCode) {
+                updateNasDeviceTokenBadge(true);
+            }
+            if (resultBox) {
+                const shareNames = (data.shares || []).map((s) => s.path).join(', ');
+                resultBox.style.color = 'var(--success)';
+                resultBox.innerText = `เชื่อมต่อสำเร็จ! พบ Shared Folders บน NAS: ${shareNames}`;
+            }
+        } else if (resultBox) {
             resultBox.style.color = 'var(--accent)';
             resultBox.innerText = `ผลการทดสอบ: ${data.error || 'ไม่สำเร็จ'}`;
         }

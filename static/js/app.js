@@ -25,6 +25,10 @@ let actressSearchTimeout = null;
 let movieFetchAbortController = null;
 let folderFetchAbortController = null;
 let actressHubAbortController = null;
+let cmdPaletteAbortController = null;
+let cmdPaletteDebounceTimer = null;
+let cmdPaletteActiveIndex = -1;
+let selectedProfileAvatarColor = '#e11d48';
 let currentMoviesCache = [];
 let currentParentFolderPath = null;
 let foldersExpanded = false;
@@ -115,6 +119,7 @@ document.addEventListener('DOMContentLoaded', () => {
     loadFolderExplorer(currentFilter.folder_path);
     loadMovies();
     setupEventListeners();
+    initScrollTopButton();
     setupScanStatusPoller();
 
     nasStatusTimer = setInterval(() => {
@@ -124,9 +129,11 @@ document.addEventListener('DOMContentLoaded', () => {
     window.addEventListener('pagehide', () => {
         if (nasStatusTimer) clearInterval(nasStatusTimer);
         if (scanPollerTimer) clearInterval(scanPollerTimer);
+        if (cmdPaletteDebounceTimer) clearTimeout(cmdPaletteDebounceTimer);
         if (movieFetchAbortController) movieFetchAbortController.abort();
         if (folderFetchAbortController) folderFetchAbortController.abort();
         if (actressHubAbortController) actressHubAbortController.abort();
+        if (cmdPaletteAbortController) cmdPaletteAbortController.abort();
     });
 });
 
@@ -470,6 +477,23 @@ function scrollToFolderSection(btn) {
 
 // ==================== MOVIES CATALOG ====================
 
+function renderMovieSkeletons(count = 10) {
+    let html = '';
+    for (let i = 0; i < count; i++) {
+        html += `
+            <div class="skeleton-card" aria-hidden="true">
+                <div class="skeleton-thumb"></div>
+                <div class="skeleton-body">
+                    <div class="skeleton-line short"></div>
+                    <div class="skeleton-line title"></div>
+                    <div class="skeleton-line medium"></div>
+                </div>
+            </div>
+        `;
+    }
+    return html;
+}
+
 async function loadMovies(isRetry = false) {
     if (movieFetchAbortController) {
         movieFetchAbortController.abort();
@@ -482,8 +506,9 @@ async function loadMovies(isRetry = false) {
     const paginationEl = $id('pagination-container');
     if (!grid) return;
 
-    grid.innerHTML = '';
-    if (loadingState) loadingState.style.display = 'block';
+    if (loadingState) loadingState.style.display = 'none';
+    const skelCount = window.innerWidth <= 640 ? 6 : 10;
+    grid.innerHTML = renderMovieSkeletons(skelCount);
 
     const params = new URLSearchParams();
     if (currentFilter.search) params.set('search', currentFilter.search);
@@ -929,13 +954,84 @@ function setupEventListeners() {
     bindSelect('rating-select', 'min_rating', (v) => parseInt(v || '0', 10) || 0);
     bindSelect('sort-select', 'sort');
 
-    // Escape key closes any open modal smoothly
+    // Global shortcuts: ⌘K / Ctrl+K Spotlight Command Palette & Escape to close modals
     window.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key && e.key.toLowerCase() === 'k') {
+            e.preventDefault();
+            const palette = $id('cmd-palette-modal');
+            if (palette && (palette.classList.contains('open') || palette.classList.contains('is-active'))) {
+                closeCommandPalette();
+            } else {
+                openCommandPalette();
+            }
+            return;
+        }
         if (e.key !== 'Escape') return;
+        closeCommandPalette();
+        closeProfileModal();
         closeLoginModal();
         closeActressHubModal();
         closePlaylistsModal();
     });
+
+    // Spotlight Command Palette input, backdrop & delegated result clicks
+    const cmdModal = $id('cmd-palette-modal');
+    const cmdInput = $id('cmd-palette-input');
+    const cmdResults = $id('cmd-palette-results');
+    if (cmdModal) {
+        cmdModal.addEventListener('click', (e) => {
+            if (e.target === cmdModal) closeCommandPalette();
+        });
+    }
+    if (cmdInput) {
+        cmdInput.addEventListener('input', (e) => {
+            const q = e.target.value.trim();
+            clearTimeout(cmdPaletteDebounceTimer);
+            cmdPaletteDebounceTimer = setTimeout(() => {
+                fetchCommandPaletteSuggestions(q);
+            }, 160);
+        });
+        cmdInput.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                moveCmdPaletteSelection(1);
+            } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                moveCmdPaletteSelection(-1);
+            } else if (e.key === 'Enter') {
+                e.preventDefault();
+                executeCmdPaletteSelection();
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
+                closeCommandPalette();
+            }
+        });
+    }
+    if (cmdResults) {
+        cmdResults.addEventListener('click', (e) => {
+            const item = e.target && e.target.closest ? e.target.closest('.cmd-item') : null;
+            if (!item || item.tagName === 'A') return;
+            e.preventDefault();
+            handleCommandPaletteAction(item);
+        });
+    }
+
+    // Profile modal backdrop click & color swatch fallback click delegation
+    const profileModal = $id('profile-modal');
+    if (profileModal) {
+        profileModal.addEventListener('click', (e) => {
+            if (e.target === profileModal) closeProfileModal();
+        });
+    }
+    const swatchContainer = $id('profile-color-swatches');
+    if (swatchContainer) {
+        swatchContainer.addEventListener('click', (e) => {
+            const sw = e.target && e.target.closest ? e.target.closest('.color-swatch') : null;
+            if (!sw) return;
+            const color = sw.dataset.color || sw.getAttribute('data-color');
+            if (color) selectAvatarColor(color, sw);
+        });
+    }
 }
 
 function resetFilters() {
@@ -1446,4 +1542,413 @@ async function pickRandomMovie() {
     } catch (e) {
         showToast('ไม่สามารถสุ่มเรื่องได้ในขณะนี้', true);
     }
+}
+
+// ==================== SPOTLIGHT COMMAND PALETTE (⌘K / Ctrl+K) ====================
+
+function openCommandPalette() {
+    const modal = $id('cmd-palette-modal');
+    if (!modal) return;
+    modal.classList.add('open', 'is-active');
+    cmdPaletteActiveIndex = -1;
+    const input = $id('cmd-palette-input');
+    if (input) {
+        setTimeout(() => {
+            input.focus();
+            input.select();
+        }, 40);
+        fetchCommandPaletteSuggestions(input.value.trim());
+    } else {
+        fetchCommandPaletteSuggestions('');
+    }
+}
+
+function closeCommandPalette() {
+    const modal = $id('cmd-palette-modal');
+    if (modal) modal.classList.remove('open', 'is-active');
+    clearTimeout(cmdPaletteDebounceTimer);
+    if (cmdPaletteAbortController) {
+        cmdPaletteAbortController.abort();
+        cmdPaletteAbortController = null;
+    }
+    cmdPaletteActiveIndex = -1;
+}
+
+function closeCommandPaletteOnBackdrop(e) {
+    if (e && e.target && e.target.id === 'cmd-palette-modal') {
+        closeCommandPalette();
+    }
+}
+
+function activateFilterTab(filterType) {
+    document.querySelectorAll('.filter-btn').forEach((t) => {
+        t.classList.toggle('active', t.dataset.filter === filterType);
+    });
+    applyTabFilter(filterType);
+    const el = $id('movies-section');
+    if (el) el.scrollIntoView({ behavior: 'smooth' });
+}
+
+function getCommandPaletteQuickActions(query) {
+    const actions = [
+        { id: 'random', icon: '🎲', title: 'สุ่มหนัง 1 เรื่อง (Random Pick)', sub: 'เลือกเรื่องแบบสุ่มแล้วเปิดเล่นทันที', keywords: 'random pick สุ่ม เรื่อง หนัง' },
+        { id: 'favorites', icon: '❤️', title: 'รายการโปรด (Favorites)', sub: 'กรองเฉพาะภาพยนตร์ที่กดถูกใจไว้', keywords: 'favorites fav รายการโปรด ถูกใจ' },
+        { id: 'history', icon: '🕒', title: 'ประวัติการดู / ดูต่อจากเดิม (History)', sub: 'ดูรายการที่รับชมล่าสุด', keywords: 'history ประวัติ ดูต่อ ล่าสุด' }
+    ];
+    if (!query) return actions;
+    const q = query.toLowerCase();
+    return actions.filter((a) => a.title.toLowerCase().includes(q) || a.keywords.includes(q));
+}
+
+async function fetchCommandPaletteSuggestions(query = '') {
+    const resultsEl = $id('cmd-palette-results');
+    if (!resultsEl) return;
+
+    if (cmdPaletteAbortController) cmdPaletteAbortController.abort();
+    const controller = new AbortController();
+    cmdPaletteAbortController = controller;
+
+    resultsEl.innerHTML = '<div class="cmd-empty"><span class="spinner"></span></div>';
+
+    try {
+        const res = await fetch(`/api/search/suggest?q=${encodeURIComponent(query)}`, { signal: controller.signal });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (controller.signal.aborted) return;
+        renderCommandPaletteResults(data, query);
+    } catch (e) {
+        if (e && e.name === 'AbortError') return;
+        renderCommandPaletteResults({ movies: [], actresses: [], playlists: [] }, query);
+    }
+}
+
+function renderCommandPaletteResults(data, query = '') {
+    const resultsEl = $id('cmd-palette-results');
+    if (!resultsEl) return;
+
+    const movies = Array.isArray(data.movies) ? data.movies : [];
+    const actresses = Array.isArray(data.actresses) ? data.actresses : [];
+    const playlists = Array.isArray(data.playlists) ? data.playlists : [];
+    const quickActions = getCommandPaletteQuickActions(query);
+
+    let html = '';
+
+    if (movies.length > 0) {
+        html += `<div class="cmd-group-title">${query ? 'ภาพยนตร์ที่ตรงกัน' : 'ภาพยนตร์แนะนำ / ล่าสุด'}</div>`;
+        html += movies.map((m) => {
+            const safeIdUrl = encodeURIComponent(m.id);
+            const codeBadge = m.code ? `<span class="tag tag-code" style="font-size:10px; padding:1px 6px;">${escapeHtml(m.code)}</span>` : '';
+            const qualBadge = m.quality ? `<span class="tag tag-quality" style="font-size:10px; padding:1px 6px;">${escapeHtml(m.quality)}</span>` : '';
+            return `
+                <a class="cmd-item" href="/player/${safeIdUrl}">
+                    <img class="cmd-item-thumb" src="/poster/${safeIdUrl}" loading="lazy" decoding="async" alt="">
+                    <div class="cmd-item-meta">
+                        <div style="font-weight:600; font-size:13px; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(m.title)}</div>
+                        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:3px; font-size:11.5px; color:var(--text-muted);">
+                            ${codeBadge}
+                            <span>${escapeHtml(m.actress || '-')}</span>
+                            ${qualBadge}
+                        </div>
+                    </div>
+                </a>
+            `;
+        }).join('');
+    }
+
+    if (actresses.length > 0) {
+        html += '<div class="cmd-group-title">นักแสดง (Actresses)</div>';
+        html += actresses.map((a) => {
+            const name = a.name || a.actress || '';
+            const count = Number(a.count ?? a.movie_count ?? 0) || 0;
+            return `
+                <button type="button" class="cmd-item" data-cmd-type="actress" data-cmd-val="${escapeHtml(name)}">
+                    <div class="cmd-item-thumb" style="display:flex; align-items:center; justify-content:center; font-size:16px; background:var(--accent-soft);">🌟</div>
+                    <div class="cmd-item-meta">
+                        <div style="font-weight:600; font-size:13px; color:#fff;">${escapeHtml(name)}</div>
+                        <div style="font-size:11.5px; color:var(--text-muted);">${count} ผลงาน</div>
+                    </div>
+                </button>
+            `;
+        }).join('');
+    }
+
+    if (playlists.length > 0) {
+        html += '<div class="cmd-group-title">เพลย์ลิสต์ (Playlists)</div>';
+        html += playlists.map((p) => `
+            <button type="button" class="cmd-item" data-cmd-type="playlist" data-cmd-id="${escapeHtml(p.id)}" data-cmd-title="${escapeHtml(p.title)}">
+                <div class="cmd-item-thumb" style="display:flex; align-items:center; justify-content:center; font-size:16px; background:var(--accent-soft);">📋</div>
+                <div class="cmd-item-meta">
+                    <div style="font-weight:600; font-size:13px; color:#fff;">${escapeHtml(p.title)}</div>
+                    <div style="font-size:11.5px; color:var(--text-muted);">เปิดดูเพลย์ลิสต์</div>
+                </div>
+            </button>
+        `).join('');
+    }
+
+    if (quickActions.length > 0) {
+        html += '<div class="cmd-group-title">คำสั่งด่วน (Quick Actions)</div>';
+        html += quickActions.map((act) => `
+            <button type="button" class="cmd-item" data-cmd-type="action" data-cmd-val="${escapeHtml(act.id)}">
+                <div class="cmd-item-thumb" style="display:flex; align-items:center; justify-content:center; font-size:16px; background:rgba(255,255,255,0.06);">${act.icon}</div>
+                <div class="cmd-item-meta">
+                    <div style="font-weight:600; font-size:13px; color:#fff;">${escapeHtml(act.title)}</div>
+                    <div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(act.sub)}</div>
+                </div>
+            </button>
+        `).join('');
+    }
+
+    if (!html) {
+        html = `<div class="cmd-empty">ไม่พบผลลัพธ์สำหรับ "${escapeHtml(query)}"</div>`;
+    }
+
+    resultsEl.innerHTML = html;
+    cmdPaletteActiveIndex = -1;
+    const items = resultsEl.querySelectorAll('.cmd-item');
+    if (items.length > 0) {
+        cmdPaletteActiveIndex = 0;
+        items[0].classList.add('active');
+    }
+}
+
+function moveCmdPaletteSelection(delta) {
+    const resultsEl = $id('cmd-palette-results');
+    if (!resultsEl) return;
+    const items = resultsEl.querySelectorAll('.cmd-item');
+    if (!items.length) return;
+
+    if (cmdPaletteActiveIndex >= 0 && cmdPaletteActiveIndex < items.length) {
+        items[cmdPaletteActiveIndex].classList.remove('active');
+    }
+    cmdPaletteActiveIndex = (cmdPaletteActiveIndex + delta + items.length) % items.length;
+    const nextItem = items[cmdPaletteActiveIndex];
+    nextItem.classList.add('active');
+    nextItem.scrollIntoView({ block: 'nearest' });
+}
+
+function executeCmdPaletteSelection() {
+    const resultsEl = $id('cmd-palette-results');
+    if (!resultsEl) return;
+    const items = resultsEl.querySelectorAll('.cmd-item');
+    if (!items.length) return;
+    const idx = cmdPaletteActiveIndex >= 0 && cmdPaletteActiveIndex < items.length ? cmdPaletteActiveIndex : 0;
+    const item = items[idx];
+    if (!item) return;
+    if (item.tagName === 'A' && item.href) {
+        closeCommandPalette();
+        window.location.href = item.href;
+    } else {
+        handleCommandPaletteAction(item);
+    }
+}
+
+function handleCommandPaletteAction(item) {
+    const type = item.dataset.cmdType;
+    if (type === 'actress') {
+        const name = item.dataset.cmdVal || '';
+        closeCommandPalette();
+        filterByActress(name);
+    } else if (type === 'playlist') {
+        const pid = item.dataset.cmdId || '';
+        const title = item.dataset.cmdTitle || '';
+        closeCommandPalette();
+        selectPlaylistFilter(pid, title);
+    } else if (type === 'action') {
+        const act = item.dataset.cmdVal;
+        closeCommandPalette();
+        if (act === 'random') pickRandomMovie();
+        else if (act === 'favorites') activateFilterTab('favorites');
+        else if (act === 'history') activateFilterTab('history');
+    }
+}
+
+// ==================== USER PROFILE & PASSWORD MODAL ====================
+
+function safeProfileHexColor(color, fallback = '#e11d48') {
+    const s = String(color || '').trim();
+    return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+
+function updateProfileModalAvatarPreview(displayName, color) {
+    const preview = $id('profile-modal-avatar-preview');
+    if (!preview) return;
+    if (color) preview.style.background = safeProfileHexColor(color, '#e11d48');
+    if (displayName) preview.innerText = String(displayName).trim().charAt(0).toUpperCase() || 'U';
+}
+
+async function openProfileModal() {
+    const modal = $id('profile-modal');
+    if (!modal) return;
+    modal.classList.add('open', 'is-active');
+
+    ['profile-cur-pass', 'profile-new-pass', 'profile-confirm-pass'].forEach((id) => {
+        const el = $id(id);
+        if (el) el.value = '';
+    });
+
+    const pill = document.querySelector('.user-profile-pill');
+    const nameInput = $id('profile-display-name');
+    if (pill) {
+        const initName = pill.dataset.displayName || '';
+        const initColor = pill.dataset.avatarColor || '#e11d48';
+        if (nameInput && initName && !nameInput.value) nameInput.value = initName;
+        selectAvatarColor(initColor);
+        updateProfileModalAvatarPreview(initName || (nameInput ? nameInput.value : 'U'), initColor);
+    }
+
+    try {
+        const res = await fetch('/api/auth/profile');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.success && data.profile) {
+            const name = data.profile.display_name || data.profile.username || '';
+            const color = data.profile.avatar_color || '#e11d48';
+            if (nameInput) nameInput.value = name;
+            selectAvatarColor(color);
+            updateProfileModalAvatarPreview(name, color);
+        }
+    } catch (e) {}
+}
+
+function closeProfileModal() {
+    const modal = $id('profile-modal');
+    if (modal) modal.classList.remove('open', 'is-active');
+}
+
+function closeProfileModalOnBackdrop(e) {
+    if (e && e.target && e.target.id === 'profile-modal') {
+        closeProfileModal();
+    }
+}
+
+function selectAvatarColor(color, btnEl = null) {
+    const safeColor = safeProfileHexColor(color, '#e11d48');
+    selectedProfileAvatarColor = safeColor;
+    const nameInput = $id('profile-display-name');
+    updateProfileModalAvatarPreview(nameInput ? nameInput.value : '', safeColor);
+    const container = $id('profile-color-swatches');
+    if (!container) return;
+    container.querySelectorAll('.color-swatch').forEach((sw) => {
+        const swColor = (sw.dataset.color || sw.getAttribute('data-color') || '').trim().toLowerCase();
+        const isMatch = btnEl ? (sw === btnEl) : (swColor === safeColor.toLowerCase());
+        sw.classList.toggle('selected', isMatch);
+        sw.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+    });
+}
+
+async function saveUserProfile() {
+    const nameEl = $id('profile-display-name');
+    const displayName = nameEl ? nameEl.value.trim() : '';
+    if (!displayName) {
+        showToast('กรุณากรอกชื่อที่แสดง (Display Name)', true);
+        return;
+    }
+
+    try {
+        const res = await fetch('/api/auth/profile', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                display_name: displayName,
+                avatar_color: selectedProfileAvatarColor
+            })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+            const finalName = data.display_name || displayName;
+            const finalColor = safeProfileHexColor(data.avatar_color || selectedProfileAvatarColor);
+
+            // Live update header avatar badge, display name & data attributes
+            const avatarBadge = $id('header-avatar-badge') || document.querySelector('.user-profile-pill .profile-avatar-badge');
+            if (avatarBadge) {
+                avatarBadge.style.background = finalColor;
+                avatarBadge.innerText = finalName.charAt(0).toUpperCase();
+            }
+            const nameSpan = $id('header-display-name') || document.querySelector('.user-profile-pill .hide-below-md');
+            if (nameSpan) {
+                nameSpan.innerText = finalName;
+            }
+            const pill = document.querySelector('.user-profile-pill');
+            if (pill) {
+                pill.dataset.displayName = finalName;
+                pill.dataset.avatarColor = finalColor;
+            }
+            updateProfileModalAvatarPreview(finalName, finalColor);
+
+            showToast('บันทึกข้อมูลโปรไฟล์เรียบร้อยแล้ว');
+            closeProfileModal();
+        } else {
+            showToast(data.error || 'ไม่สามารถบันทึกโปรไฟล์ได้', true);
+        }
+    } catch (e) {
+        showToast('เกิดข้อผิดพลาดในการเชื่อมต่อ', true);
+    }
+}
+
+async function changeUserPassword() {
+    const curEl = $id('profile-cur-pass');
+    const newEl = $id('profile-new-pass');
+    const confirmEl = $id('profile-confirm-pass');
+    const curPass = curEl ? curEl.value : '';
+    const newPass = newEl ? newEl.value : '';
+    const confirmPass = confirmEl ? confirmEl.value : '';
+
+    if (!curPass || !newPass || !confirmPass) {
+        showToast('กรุณากรอกรหัสผ่านให้ครบทุกช่อง', true);
+        return;
+    }
+    if (newPass.length < 6 || newPass.length > 128) {
+        showToast('รหัสผ่านใหม่ต้องมีความยาว 6–128 ตัวอักษร', true);
+        return;
+    }
+    if (newPass !== confirmPass) {
+        showToast('รหัสผ่านใหม่และยืนยันรหัสผ่านไม่ตรงกัน', true);
+        return;
+    }
+
+    try {
+        const res = await fetch('/api/auth/change-password', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                current_password: curPass,
+                new_password: newPass
+            })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+            if (curEl) curEl.value = '';
+            if (newEl) newEl.value = '';
+            if (confirmEl) confirmEl.value = '';
+            showToast(data.message || 'เปลี่ยนรหัสผ่านเรียบร้อยแล้ว');
+        } else {
+            showToast(data.error || 'ไม่สามารถเปลี่ยนรหัสผ่านได้', true);
+        }
+    } catch (e) {
+        showToast('เกิดข้อผิดพลาดในการเชื่อมต่อ', true);
+    }
+}
+
+// ==================== BACK-TO-TOP SMOOTH SCROLL ====================
+
+function scrollToTopSmooth() {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function initScrollTopButton() {
+    const btn = $id('btn-scroll-top');
+    if (!btn) return;
+    let ticking = false;
+    const updateVisibility = () => {
+        ticking = false;
+        const y = window.scrollY || document.documentElement.scrollTop || 0;
+        btn.classList.toggle('visible', y > 360);
+    };
+    window.addEventListener('scroll', () => {
+        if (!ticking) {
+            ticking = true;
+            requestAnimationFrame(updateVisibility);
+        }
+    }, { passive: true });
+    updateVisibility();
 }

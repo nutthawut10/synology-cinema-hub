@@ -105,19 +105,19 @@
                         <span id="ov-nas-badge" class="tag tag-sub">กำลังตรวจสอบ...</span>
                     </div>
                     <div style="display:flex; flex-direction:column; gap:10px; font-size:13px;">
-                        <div style="display:flex; justify-content:space-between;">
-                            <span style="color:var(--text-secondary);">DSM Endpoint:</span>
-                            <a id="ov-nas-url" href="{{ synology_url }}" target="_blank" rel="noopener noreferrer" style="color:var(--info); font-family:'JetBrains Mono',monospace;">{{ synology_url }}</a>
+                        <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                            <span style="color:var(--text-secondary); flex-shrink:0;">DSM Endpoint:</span>
+                            <a id="ov-nas-url" href="{{ synology_url }}" target="_blank" rel="noopener noreferrer" style="color:var(--info); font-family:'JetBrains Mono',monospace; word-break:break-all; text-align:right;">{{ synology_url }}</a>
                         </div>
-                        <div style="display:flex; justify-content:space-between;">
+                        <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
                             <span style="color:var(--text-secondary);">สถานะ HTTP / WebAPI:</span>
                             <strong id="ov-http-status">-</strong>
                         </div>
-                        <div style="display:flex; justify-content:space-between;">
+                        <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
                             <span style="color:var(--text-secondary);">สถานะ SMB / Mount Drive:</span>
                             <strong id="ov-smb-status">-</strong>
                         </div>
-                        <div style="display:flex; justify-content:space-between;">
+                        <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
                             <span style="color:var(--text-secondary);">เวลาตอบสนอง (Latency):</span>
                             <strong id="ov-ping" style="font-family:'JetBrains Mono',monospace;">-</strong>
                         </div>
@@ -316,6 +316,7 @@
             <div class="panel-card">
                 <div class="panel-title">
                     <span>ตั้งค่าการเชื่อมต่อ Synology NAS (รองรับการย้ายไปรันบน Server อื่น)</span>
+                    <span id="nas-device-token-badge" class="tag tag-sub" style="display:none;">🔐 2FA Device Token พร้อมใช้งาน</span>
                 </div>
                 <p style="font-size:13px; color:var(--text-secondary); margin-bottom:18px;">
                     ระบบรองรับทั้งการเชื่อมต่อผ่าน <strong>Mounted Path (SMB / CIFS / NFS)</strong> และการเชื่อมต่อผ่าน <strong>Synology DSM WebAPI (HTTP/HTTPS)</strong> เพื่อให้สามารถนำ Webapp นี้ไปรันบน Windows, Linux Server, VPS หรือ Docker ได้ทันที
@@ -361,6 +362,11 @@
                     <div class="form-group">
                         <label class="form-label">Synology DSM Password</label>
                         <input id="cfg-nas-password" class="form-input" type="password" placeholder="รหัสผ่านเข้า Synology DSM">
+                    </div>
+
+                    <div class="form-group" style="grid-column: 1 / -1;">
+                        <label class="form-label" for="cfg-nas-otp">รหัสยืนยันตัวตน 2 ชั้น Synology 2FA OTP (ไม่บังคับ — กรอกเฉพาะเมื่อล็อกอินครั้งแรกหรือเปลี่ยนเครื่อง)</label>
+                        <input id="cfg-nas-otp" class="form-input" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="รหัส OTP 6 หลักจาก Authenticator (ถ้าเปิด 2FA บน DSM)" style="max-width:320px; font-family:'JetBrains Mono',monospace; letter-spacing:2px;">
                     </div>
 
                     <div class="form-group" style="grid-column: 1 / -1;">
