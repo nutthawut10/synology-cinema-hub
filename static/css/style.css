@@ -4677,6 +4677,188 @@ body.lights-off .fab-scroll-top:hover {
   }
 }
 
+/* 8b. Galaxy Z Fold 7 Cover Screen & Small Mobile Navbar Fix (<= 480px) */
+@media screen and (max-width: 480px) {
+  .hide-on-xs {
+    display: none !important;
+  }
+
+  .brand-sub {
+    display: none !important;
+  }
+
+  .header-inner {
+    padding: 8px 0;
+    gap: 8px;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .brand-link {
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .brand-mark {
+    width: 26px;
+    height: 26px;
+    font-size: 10.5px;
+    border-radius: 7px;
+  }
+
+  .brand-text {
+    font-size: 13.5px;
+    letter-spacing: 0.2px;
+  }
+
+  .header-actions {
+    gap: 5px;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    max-width: calc(100% - 110px);
+  }
+
+  .header-actions .btn,
+  .header-actions .btn-sm {
+    min-height: 36px;
+    height: 36px;
+    min-width: 36px;
+    padding: 0 9px;
+    border-radius: 10px;
+    font-size: 12px;
+    justify-content: center;
+  }
+
+  .header-actions #nas-pill {
+    display: none !important;
+  }
+
+  .header-actions .user-profile-pill {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 6px;
+    border-radius: 999px;
+  }
+
+  .header-search .search-field {
+    height: 38px;
+    font-size: 13.5px;
+    padding-right: 38px;
+  }
+
+  .header-search #cmd-palette-trigger.cmd-kbd {
+    display: none !important;
+  }
+
+  /* Player Page Compact Single-Row Navbar on Fold 7 Cover Screen */
+  body.page-player .player-header-inner {
+    flex-wrap: nowrap !important;
+    min-height: 50px;
+    height: 50px;
+    padding: 0 10px;
+    gap: 6px;
+  }
+
+  body.page-player .player-header-left {
+    min-width: 0;
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  body.page-player .player-back-btn {
+    min-height: 36px;
+    height: 36px;
+    padding: 0 9px;
+    flex-shrink: 0;
+    font-size: 12px;
+  }
+
+  body.page-player .player-header-title {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  body.page-player .player-header-code {
+    flex-shrink: 0;
+    font-size: 11px;
+    padding: 2px 6px;
+  }
+
+  body.page-player .player-header-sub {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+  }
+
+  body.page-player .player-header-actions {
+    flex-shrink: 0;
+    gap: 4px;
+    max-width: none;
+  }
+
+  body.page-player .player-header-actions .btn,
+  body.page-player .player-header-actions .btn-sm {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+    padding: 0;
+  }
+
+  /* Floating Bottom Nav — Guaranteed Centered & Evenly Spaced */
+  .mobile-bottom-nav {
+    left: 50%;
+    right: auto;
+    transform: translateX(-50%);
+    width: calc(100% - 16px);
+    max-width: 420px;
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    gap: 2px;
+    padding: 0 6px;
+  }
+
+  .mobile-bottom-nav .mob-nav-item {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 4px 2px;
+    overflow: hidden;
+  }
+
+  .mobile-bottom-nav .mob-nav-item span {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media screen and (max-width: 390px) {
+  body.page-player .player-back-btn span {
+    display: none;
+  }
+
+  body.page-player .player-back-btn {
+    width: 36px;
+    min-width: 36px;
+    padding: 0;
+  }
+
+  .brand-text {
+    font-size: 12.5px;
+  }
+}
+
 /* 9. Landscape Mobile — Prevent Modal & Spotlight Overflow */
 @media (max-height: 540px) and (orientation: landscape) {
   .modal-backdrop {
