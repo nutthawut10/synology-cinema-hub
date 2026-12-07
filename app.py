@@ -1480,10 +1480,14 @@ def stream_movie(movie_id):
     finally:
         conn.close()
     
-    if not row or not row['file_path'] or not os.path.exists(row['file_path']):
+    if not row or not row['file_path']:
         return Response("Video file not found on NAS", status=404)
         
     file_path = row['file_path']
+    if not os.path.exists(file_path):
+        # Remote VPS mode: proxy-stream directly from Synology NAS WebAPI
+        return nas_manager.stream_file_webapi(file_path, range_header=request.headers.get('Range'))
+
     remux = request.args.get('remux', '0') == '1'
     start_time = request.args.get('start', '00:00:00')
     
@@ -1576,8 +1580,10 @@ def download_movie(movie_id):
         row = cursor.fetchone()
     finally:
         conn.close()
-    if not row or not row['file_path'] or not os.path.exists(row['file_path']):
+    if not row or not row['file_path']:
         return Response("File not found", status=404)
+    if not os.path.exists(row['file_path']):
+        return nas_manager.stream_file_webapi(row['file_path'], as_attachment=True, download_name=row['file_name'])
     return send_file(row['file_path'], as_attachment=True, download_name=row['file_name'])
 
 @app.route('/poster/<movie_id>')
@@ -2214,9 +2220,10 @@ def api_admin_nas_test():
     Test Synology DSM WebAPI credentials & list shared folders
     """
     data = request.get_json(silent=True) or {}
+    otp_code = (data.pop('otp_code', None) or '').strip() or None
     cfg = nas_manager.get_config()
     cfg.update({k: v for k, v in data.items() if v is not None})
-    result = nas_manager.list_webapi_shares(cfg)
+    result = nas_manager.list_webapi_shares(cfg, otp_code=otp_code)
     return jsonify(result)
 
 @app.route('/api/admin/nas-browse')
@@ -2681,8 +2688,9 @@ if __name__ == '__main__':
         except Exception:
             pass
 
-    t_alt = threading.Thread(target=run_alt_port, daemon=True)
-    t_alt.start()
+    if SERVER_ALT_PORT and int(SERVER_ALT_PORT) > 0:
+        t_alt = threading.Thread(target=run_alt_port, daemon=True)
+        t_alt.start()
 
     print("=" * 60)
     print("  🎬 Synology 18+ Cinema Hub Web Application")

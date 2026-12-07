@@ -51,6 +51,7 @@ class SynologyNASManager:
             "nas_protocol": proto,
             "nas_username": get_setting("nas_username", ""),
             "nas_password": get_setting("nas_password", ""),
+            "nas_device_id": get_setting("nas_device_id", ""),
             "nas_share_path": get_setting("nas_share_path", "/Share File/Bittorrent/Movie/Japan"),
             "nas_local_path": get_setting("nas_local_path", NAS_MEDIA_PATH),
             "nas_unc_path": get_setting("nas_unc_path", NAS_MEDIA_PATH_UNC),
@@ -62,7 +63,7 @@ class SynologyNASManager:
             return
         keys = [
             "nas_mode", "nas_host", "nas_port", "nas_protocol",
-            "nas_username", "nas_password", "nas_share_path",
+            "nas_username", "nas_password", "nas_device_id", "nas_share_path",
             "nas_local_path", "nas_unc_path", "auto_scan_startup"
         ]
         for k in keys:
@@ -94,7 +95,11 @@ class SynologyNASManager:
     def get_base_url(self, cfg=None):
         if not cfg:
             cfg = self.get_config()
-        return f"{cfg['nas_protocol']}://{cfg['nas_host']}:{cfg['nas_port']}"
+        proto = cfg['nas_protocol']
+        port = int(cfg['nas_port'] or (443 if proto == 'https' else 80))
+        if (proto == 'https' and port == 443) or (proto == 'http' and port == 80):
+            return f"{proto}://{cfg['nas_host']}"
+        return f"{proto}://{cfg['nas_host']}:{port}"
 
     def get_active_local_path(self, cfg=None):
         if not cfg:
@@ -201,19 +206,27 @@ class SynologyNASManager:
         with urllib.request.urlopen(req, timeout=8, context=_make_ssl_context()) as resp:
             return json.loads(resp.read().decode('utf-8', errors='ignore'))
 
-    def login_webapi(self, custom_cfg=None):
+    def login_webapi(self, custom_cfg=None, otp_code=None):
         """
-        Authenticate against Synology DSM WebAPI (SYNO.API.Auth)
+        Authenticate against Synology DSM WebAPI (SYNO.API.Auth).
+        Supports DSM 6/7 (entry.cgi & auth.cgi) and 2FA OTP / persistent device_id token.
         """
         cfg = custom_cfg or self.get_config()
         if not cfg.get("nas_username") or not cfg.get("nas_password"):
             return {"success": False, "error": "กรุณาระบุ Username และ Password ของ Synology DSM"}
 
+        otp_required = False
         try:
-            # Try version 6 / 3 / 2 for broad DSM 6 & DSM 7 compatibility
-            for ver in ["6", "3", "2"]:
+            attempts = [
+                ("entry.cgi", "6"),
+                ("entry.cgi", "7"),
+                ("auth.cgi", "6"),
+                ("auth.cgi", "3"),
+                ("auth.cgi", "2"),
+            ]
+            for cgi_path, ver in attempts:
                 try:
-                    res = self._api_request("auth.cgi", {
+                    params = {
                         "api": "SYNO.API.Auth",
                         "version": ver,
                         "method": "login",
@@ -221,26 +234,172 @@ class SynologyNASManager:
                         "passwd": cfg["nas_password"],
                         "session": "FileStation",
                         "format": "sid"
-                    }, cfg)
+                    }
+                    if otp_code:
+                        params["otp_code"] = str(otp_code).strip()
+                        params["enable_device_token"] = "yes"
+                        params["device_name"] = "SynologyCinemaHub"
+                    elif cfg.get("nas_device_id"):
+                        params["device_id"] = cfg["nas_device_id"]
+                        params["device_name"] = "SynologyCinemaHub"
+
+                    res = self._api_request(cgi_path, params, cfg)
                     if res.get("success") and "data" in res and "sid" in res["data"]:
                         sid = res["data"]["sid"]
+                        did = res["data"].get("did")
+                        if did:
+                            set_setting("nas_device_id", did)
                         with self._lock:
                             self._sid = sid
                             self._last_login = time.time()
-                        return {"success": True, "sid": sid, "version": ver}
+                        return {"success": True, "sid": sid, "did": did, "version": ver}
+                    err_code = (res.get("error") or {}).get("code")
+                    if err_code == 403:
+                        otp_required = True
+                        break
                 except Exception:
                     continue
 
+            if otp_required:
+                return {
+                    "success": False,
+                    "otp_required": True,
+                    "error": "บัญชี Synology เปิดใช้งาน 2FA (OTP) กรุณากรอกรหัส OTP 6 หลัก 1 ครั้งเพื่อรับ Device Token ถาวร หรือใช้บัญชีที่ไม่ได้เปิด 2FA"
+                }
             return {"success": False, "error": "การยืนยันตัวตนล้มเหลว กรุณาตรวจสอบ Username/Password หรือสิทธิ์การใช้ File Station"}
         except Exception as e:
             return {"success": False, "error": f"ไม่สามารถเชื่อมต่อ WebAPI ได้: {str(e)}"}
 
-    def list_webapi_shares(self, custom_cfg=None):
+    def get_valid_sid(self, cfg=None):
+        """Return cached Synology SID (valid ~20 min) or login transparently."""
+        now = time.time()
+        with self._lock:
+            if self._sid and (now - self._last_login) < 1200:
+                return self._sid
+        auth = self.login_webapi(cfg)
+        if auth.get("success"):
+            return auth["sid"]
+        return None
+
+    def local_to_syno_path(self, file_path, cfg=None):
+        """Map Windows/UNC/local movie path to Synology FileStation share path."""
+        if not file_path:
+            return None
+        if not cfg:
+            cfg = self.get_config()
+        norm = str(file_path).replace("\\", "/")
+        if norm.startswith("/") and not norm.startswith("//"):
+            return norm
+        share_root = (cfg.get("nas_share_path") or "/Share File/Bittorrent/Movie/Japan").rstrip("/")
+        candidates = [
+            (cfg.get("nas_local_path") or "").replace("\\", "/").rstrip("/"),
+            (cfg.get("nas_unc_path") or "").replace("\\", "/").rstrip("/"),
+            NAS_MEDIA_PATH.replace("\\", "/").rstrip("/"),
+            NAS_MEDIA_PATH_UNC.replace("\\", "/").rstrip("/"),
+        ]
+        for prefix in candidates:
+            if prefix and norm.lower().startswith(prefix.lower()):
+                rel = norm[len(prefix):].lstrip("/")
+                return f"{share_root}/{rel}" if rel else share_root
+        return None
+
+    def stream_file_webapi(self, file_path, range_header=None, as_attachment=False, download_name=None):
+        """Proxy-stream a media file directly from Synology NAS via SYNO.FileStation.Download (HTTP 206 supported)."""
+        import mimetypes
+        from flask import Response
+        cfg = self.get_config()
+        syno_path = self.local_to_syno_path(file_path, cfg)
+        if not syno_path:
+            return Response("Cannot map NAS path", status=404)
+        sid = self.get_valid_sid(cfg)
+        if not sid:
+            return Response("Synology NAS WebAPI authentication required (check NAS credentials/2FA in Admin)", status=502)
+
+        base_url = self.get_base_url(cfg)
+        qs = urllib.parse.urlencode({
+            "api": "SYNO.FileStation.Download",
+            "version": "2",
+            "method": "download",
+            "path": json.dumps([syno_path]),
+            "mode": "download" if as_attachment else "open",
+            "_sid": sid
+        })
+        url = f"{base_url}/webapi/entry.cgi?{qs}"
+        headers = {"User-Agent": "SynologyCinemaHub/2.0"}
+        if range_header:
+            headers["Range"] = range_header
+
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            upstream = urllib.request.urlopen(req, timeout=30, context=_make_ssl_context())
+        except Exception as e:
+            return Response(f"NAS WebAPI stream error: {e}", status=502)
+
+        status_code = upstream.status
+        mime, _ = mimetypes.guess_type(syno_path)
+        if not mime:
+            mime = upstream.headers.get("Content-Type") or "application/octet-stream"
+
+        resp_headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-cache",
+        }
+        if upstream.headers.get("Content-Length"):
+            resp_headers["Content-Length"] = upstream.headers.get("Content-Length")
+        if upstream.headers.get("Content-Range"):
+            resp_headers["Content-Range"] = upstream.headers.get("Content-Range")
+        if as_attachment:
+            fname = download_name or os.path.basename(syno_path)
+            resp_headers["Content-Disposition"] = f'attachment; filename="{urllib.parse.quote(fname)}"'
+
+        def generate():
+            try:
+                while True:
+                    chunk = upstream.read(262144)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+
+        return Response(generate(), status=status_code, mimetype=mime, headers=resp_headers, direct_passthrough=True)
+
+    def fetch_file_bytes_webapi(self, file_path, max_bytes=2 * 1024 * 1024):
+        """Fetch a small file (subtitle/poster) from Synology NAS via WebAPI."""
+        cfg = self.get_config()
+        syno_path = self.local_to_syno_path(file_path, cfg)
+        if not syno_path:
+            return None
+        sid = self.get_valid_sid(cfg)
+        if not sid:
+            return None
+        base_url = self.get_base_url(cfg)
+        qs = urllib.parse.urlencode({
+            "api": "SYNO.FileStation.Download",
+            "version": "2",
+            "method": "download",
+            "path": json.dumps([syno_path]),
+            "mode": "open",
+            "_sid": sid
+        })
+        req = urllib.request.Request(f"{base_url}/webapi/entry.cgi?{qs}", headers={"User-Agent": "SynologyCinemaHub/2.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=15, context=_make_ssl_context()) as resp:
+                if resp.status == 200:
+                    return resp.read(max_bytes)
+        except Exception:
+            pass
+        return None
+
+    def list_webapi_shares(self, custom_cfg=None, otp_code=None):
         """
         List shared folders on Synology NAS via FileStation API
         """
         cfg = custom_cfg or self.get_config()
-        auth = self.login_webapi(cfg)
+        auth = self.login_webapi(cfg, otp_code=otp_code)
         if not auth.get("success"):
             return auth
 
