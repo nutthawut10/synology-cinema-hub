@@ -398,7 +398,66 @@ class SynologyNASManager:
 
         return Response(generate(), status=status_code, mimetype=mime, headers=resp_headers, direct_passthrough=True)
 
-    def fetch_file_bytes_webapi(self, file_path, max_bytes=2 * 1024 * 1024):
+    def get_webapi_download_url(self, file_path, cfg=None):
+        """Build an authenticated SYNO.FileStation.Download URL (for ffmpeg/ffprobe on remote VPS)."""
+        if not cfg:
+            cfg = self.get_config()
+        syno_path = self.local_to_syno_path(file_path, cfg)
+        if not syno_path:
+            return None
+        sid = self.get_valid_sid(cfg)
+        if not sid:
+            return None
+        base_url = self.get_base_url(cfg)
+        qs = urllib.parse.urlencode({
+            "api": "SYNO.FileStation.Download",
+            "version": "2",
+            "method": "download",
+            "path": json.dumps([syno_path]),
+            "mode": "open",
+            "_sid": sid
+        })
+        return f"{base_url}/webapi/entry.cgi?{qs}"
+
+    def find_adjacent_subtitle_webapi(self, file_path, code=""):
+        """Search the movie's Synology NAS folder for an adjacent .srt/.vtt/.ass subtitle file."""
+        cfg = self.get_config()
+        syno_path = self.local_to_syno_path(file_path, cfg)
+        if not syno_path or "/" not in syno_path:
+            return None
+        sid = self.get_valid_sid(cfg)
+        if not sid:
+            return None
+        folder_path = syno_path.rsplit("/", 1)[0]
+        base_no_ext = os.path.splitext(os.path.basename(syno_path))[0].lower()
+        code_lower = (code or "").lower()
+        try:
+            res = self._api_request("entry.cgi", {
+                "api": "SYNO.FileStation.List",
+                "version": "2",
+                "method": "list",
+                "folder_path": folder_path,
+                "_sid": sid
+            }, cfg)
+            if not res.get("success"):
+                return None
+            files = res.get("data", {}).get("files", [])
+            fallback = None
+            for f in files:
+                if f.get("isdir"):
+                    continue
+                name = f.get("name") or ""
+                nlow = name.lower()
+                if nlow.endswith(('.srt', '.vtt', '.ass', '.ssa')):
+                    if (code_lower and code_lower in nlow) or (base_no_ext and base_no_ext in nlow) or 'sub' in nlow or 'thai' in nlow or 'ซับ' in nlow:
+                        return f.get("path")
+                    if not fallback:
+                        fallback = f.get("path")
+            return fallback
+        except Exception:
+            return None
+
+    def fetch_file_bytes_webapi(self, file_path, max_bytes=10 * 1024 * 1024):
         """Fetch a small file (subtitle/poster) from Synology NAS via WebAPI."""
         cfg = self.get_config()
         syno_path = self.local_to_syno_path(file_path, cfg)

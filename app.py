@@ -40,7 +40,8 @@ from scanner import scan_state, start_scan_async, get_active_media_path, clean_o
 from streamer import (
     stream_video_range, stream_remux_mp4, hls_manager, sanitize_id, serve_cached_image,
     get_or_generate_thumbnail, capture_frame_to_thumbnail, convert_srt_to_vtt,
-    probe_video_duration, extract_preview_frame, extract_embedded_subtitle_vtt
+    convert_srt_bytes_to_vtt, probe_video_duration, extract_preview_frame,
+    extract_embedded_subtitle_vtt, SUBTITLE_CACHE_DIR
 )
 from nas_connector import nas_manager
 from metadata_fetcher import (
@@ -1779,6 +1780,15 @@ def movie_poster(movie_id):
 
 @app.route('/subtitle/<movie_id>')
 def movie_subtitle(movie_id):
+    safe_id = sanitize_id(movie_id)
+    cached_vtt = os.path.join(SUBTITLE_CACHE_DIR, f"{safe_id}.vtt") if safe_id else None
+    if cached_vtt and os.path.exists(cached_vtt) and os.path.getsize(cached_vtt) > 50:
+        try:
+            with open(cached_vtt, 'r', encoding='utf-8', errors='ignore') as f:
+                return Response(f.read(), mimetype='text/vtt; charset=utf-8')
+        except Exception:
+            pass
+
     conn = get_db()
     try:
         cursor = conn.cursor()
@@ -1791,12 +1801,24 @@ def movie_subtitle(movie_id):
         file_path = row['file_path'] or ''
         sub_path = row['subtitle_path']
 
-        # 1. Direct recorded subtitle file
-        if sub_path and os.path.exists(sub_path):
-            vtt = convert_srt_to_vtt(sub_path)
-            return Response(vtt, mimetype='text/vtt; charset=utf-8')
+        # 1. Direct recorded subtitle file (local or remote Synology WebAPI)
+        if sub_path:
+            if os.path.exists(sub_path):
+                vtt = convert_srt_to_vtt(sub_path)
+                return Response(vtt, mimetype='text/vtt; charset=utf-8')
+            else:
+                raw_sub = nas_manager.fetch_file_bytes_webapi(sub_path, max_bytes=4 * 1024 * 1024)
+                if raw_sub:
+                    vtt = convert_srt_bytes_to_vtt(raw_sub, os.path.splitext(sub_path)[1].lower())
+                    if cached_vtt and len(vtt.strip()) > 20:
+                        try:
+                            with open(cached_vtt, 'w', encoding='utf-8') as f:
+                                f.write(vtt)
+                        except Exception:
+                            pass
+                    return Response(vtt, mimetype='text/vtt; charset=utf-8')
 
-        # 2. Check adjacent files in the movie folder for .srt, .vtt, .ass
+        # 2. Check adjacent files in the movie folder for .srt, .vtt, .ass (local or remote NAS)
         if file_path and os.path.exists(file_path):
             parent_dir = os.path.dirname(file_path)
             base_no_ext = os.path.splitext(os.path.basename(file_path))[0].lower()
@@ -1805,15 +1827,28 @@ def movie_subtitle(movie_id):
             try:
                 for entry in os.listdir(parent_dir):
                     elower = entry.lower()
-                    if elower.endswith(('.srt', '.vtt', '.ass')):
+                    if elower.endswith(('.srt', '.vtt', '.ass', '.ssa')):
                         if (code_lower and code_lower in elower) or (base_no_ext and base_no_ext in elower) or 'sub' in elower or 'thai' in elower or 'ซับ' in elower:
                             found_sub = os.path.join(parent_dir, entry)
                             vtt = convert_srt_to_vtt(found_sub)
                             return Response(vtt, mimetype='text/vtt; charset=utf-8')
             except Exception:
                 pass
+        elif file_path:
+            adj_syno = nas_manager.find_adjacent_subtitle_webapi(file_path, row['code'] or '')
+            if adj_syno:
+                raw_sub = nas_manager.fetch_file_bytes_webapi(adj_syno, max_bytes=4 * 1024 * 1024)
+                if raw_sub:
+                    vtt = convert_srt_bytes_to_vtt(raw_sub, os.path.splitext(adj_syno)[1].lower())
+                    if cached_vtt and len(vtt.strip()) > 20:
+                        try:
+                            with open(cached_vtt, 'w', encoding='utf-8') as f:
+                                f.write(vtt)
+                        except Exception:
+                            pass
+                    return Response(vtt, mimetype='text/vtt; charset=utf-8')
 
-        # 3. Embedded subtitle in container (.mkv, .mp4)
+        # 3. Embedded subtitle in container (.mkv, .mp4) — supports both local and remote NAS WebAPI
         ext = (row['extension'] or '').lower()
         if file_path and (ext in ['.mkv', '.mp4'] or row['has_sub_thai']):
             vtt = extract_embedded_subtitle_vtt(movie_id, file_path)

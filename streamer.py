@@ -426,8 +426,8 @@ def serve_cached_image(img_path, mimetype, max_age=3600):
 
 def get_or_generate_thumbnail(movie_id, file_path, poster_path=None):
     """
-    Return existing cover image or generate thumbnail from video with ffmpeg.
-    Throttled by semaphore to prevent overloading NAS/CPU when many cards load simultaneously.
+    Return existing cover image (local or fetched from Synology WebAPI) or generate
+    thumbnail from video with ffmpeg (local or remote NAS WebAPI URL).
     """
     if poster_path and os.path.exists(poster_path):
         ext = os.path.splitext(poster_path)[1].lower()
@@ -436,27 +436,64 @@ def get_or_generate_thumbnail(movie_id, file_path, poster_path=None):
         
     safe_id = sanitize_id(movie_id)
     cached_thumb = os.path.join(THUMBNAILS_DIR, f"{safe_id}.jpg")
-    if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 1000:
+    if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 500:
         return serve_cached_image(cached_thumb, 'image/jpeg')
-        
+
+    # Remote VPS mode: fetch recorded poster_path from Synology NAS WebAPI and cache locally
+    if poster_path and not os.path.exists(poster_path) and safe_id:
+        try:
+            from nas_connector import nas_manager
+            raw_img = nas_manager.fetch_file_bytes_webapi(poster_path, max_bytes=8 * 1024 * 1024)
+            if raw_img and len(raw_img) > 500:
+                tmp_p = os.path.join(THUMBNAILS_DIR, f"{safe_id}.{threading.get_ident()}.dl.tmp")
+                try:
+                    with open(tmp_p, 'wb') as f:
+                        f.write(raw_img)
+                    os.replace(tmp_p, cached_thumb)
+                finally:
+                    if os.path.exists(tmp_p):
+                        try: os.remove(tmp_p)
+                        except OSError: pass
+                ext = os.path.splitext(poster_path)[1].lower()
+                mime = 'image/jpeg' if ext in ['.jpg', '.jpeg'] else ('image/webp' if ext == '.webp' else 'image/png')
+                return serve_cached_image(cached_thumb, mime)
+        except Exception:
+            pass
+
+    # Generate thumbnail frame via ffmpeg (local file or remote Synology WebAPI URL)
+    ffmpeg_input = None
+    is_remote_url = False
     if file_path and os.path.exists(file_path):
-        acquired = thumb_semaphore.acquire(timeout=2.0)
+        ffmpeg_input = file_path
+    elif file_path and safe_id:
+        try:
+            from nas_connector import nas_manager
+            remote_url = nas_manager.get_webapi_download_url(file_path)
+            if remote_url:
+                ffmpeg_input = remote_url
+                is_remote_url = True
+        except Exception:
+            pass
+
+    if ffmpeg_input:
+        acquired = thumb_semaphore.acquire(timeout=3.0)
         if acquired:
             tmp_thumb = os.path.join(THUMBNAILS_DIR, f"{safe_id}.{threading.get_ident()}.tmp.jpg")
             try:
-                if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 1000:
+                if os.path.exists(cached_thumb) and os.path.getsize(cached_thumb) > 500:
                     return serve_cached_image(cached_thumb, 'image/jpeg')
-                cmd = [
-                    'ffmpeg',
-                    '-ss', '00:02:30',
-                    '-i', file_path,
+                cmd = ['ffmpeg', '-ss', '00:02:30']
+                if is_remote_url:
+                    cmd += ['-reconnect', '1', '-reconnect_streamed', '1']
+                cmd += [
+                    '-i', ffmpeg_input,
                     '-map', '0:v:0',
                     '-vframes', '1',
                     '-q:v', '3',
                     '-vf', 'scale=640:-1',
                     '-y', tmp_thumb
                 ]
-                subprocess.run(cmd, capture_output=True, timeout=8)
+                subprocess.run(cmd, capture_output=True, timeout=18 if is_remote_url else 8)
                 if os.path.exists(tmp_thumb) and os.path.getsize(tmp_thumb) > 500:
                     os.replace(tmp_thumb, cached_thumb)
                     return serve_cached_image(cached_thumb, 'image/jpeg')
@@ -469,7 +506,7 @@ def get_or_generate_thumbnail(movie_id, file_path, poster_path=None):
                 thumb_semaphore.release()
             
     resp = Response(FALLBACK_SVG, mimetype='image/svg+xml')
-    resp.headers['Cache-Control'] = 'public, max-age=3600'
+    resp.headers['Cache-Control'] = 'no-cache, must-revalidate'
     resp.headers['Access-Control-Allow-Origin'] = '*'
     return resp
 
@@ -517,23 +554,22 @@ def capture_frame_to_thumbnail(movie_id, file_path, timestamp_sec=120):
             except OSError:
                 pass
 
-def convert_srt_to_vtt(srt_path):
-    if not srt_path or not os.path.exists(srt_path):
+def convert_srt_bytes_to_vtt(raw_bytes, ext='.srt'):
+    if not raw_bytes:
         return "WEBVTT\n\n"
     try:
         content = None
         for enc in ['utf-8-sig', 'utf-8', 'tis-620', 'cp874', 'cp1252']:
             try:
-                with open(srt_path, 'r', encoding=enc) as f:
-                    content = f.read()
+                content = raw_bytes.decode(enc)
                 break
             except UnicodeDecodeError:
                 continue
-        if not content:
-            with open(srt_path, 'r', errors='ignore') as f:
-                content = f.read()
+        if content is None:
+            content = raw_bytes.decode('utf-8', errors='ignore')
 
-        ext = os.path.splitext(srt_path)[1].lower()
+        content = content.replace('\r\n', '\n').replace('\r', '\n')
+        ext = (ext or '.srt').lower()
         if ext in ['.ass', '.ssa']:
             cues = ["WEBVTT\n"]
             for line in content.splitlines():
@@ -542,7 +578,6 @@ def convert_srt_to_vtt(srt_path):
                     if len(parts) >= 10:
                         start_t = parts[1].strip()
                         end_t = parts[2].strip()
-                        # Pad H:MM:SS.cc -> 0H:MM:SS.cc0
                         def _fmt_ass(t):
                             m = re.match(r'(\d+):(\d{2}):(\d{2})\.(\d{2})', t)
                             if not m: return "00:00:00.000"
@@ -554,15 +589,32 @@ def convert_srt_to_vtt(srt_path):
 
         if content.lstrip().startswith("WEBVTT"):
             return content
-        vtt_content = "WEBVTT\n\n" + re.sub(r'(\d{2}:\d{2}:\d{2}),(\d{3})', r'\1.\2', content)
-        return vtt_content
+        # Normalize SRT timestamps (supports 1 or 2 digit hours and comma/dot ms)
+        def _norm_ts(m):
+            hh = int(m.group(1))
+            mm = m.group(2)
+            ss = m.group(3)
+            ms = m.group(4).ljust(3, '0')[:3]
+            return f"{hh:02d}:{mm}:{ss}.{ms}"
+        body = re.sub(r'(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})', _norm_ts, content)
+        return "WEBVTT\n\n" + body
+    except Exception:
+        return "WEBVTT\n\n"
+
+def convert_srt_to_vtt(srt_path):
+    if not srt_path or not os.path.exists(srt_path):
+        return "WEBVTT\n\n"
+    try:
+        with open(srt_path, 'rb') as f:
+            raw = f.read()
+        return convert_srt_bytes_to_vtt(raw, os.path.splitext(srt_path)[1].lower())
     except Exception:
         return "WEBVTT\n\n"
 
 def extract_embedded_subtitle_vtt(movie_id, file_path):
     """Extract embedded subtitle stream (ASS/SRT/VTT) from MKV/MP4 into WebVTT and cache it."""
     safe_id = sanitize_id(movie_id)
-    if not safe_id or not file_path or not os.path.exists(file_path):
+    if not safe_id:
         return "WEBVTT\n\n"
     cached_vtt = os.path.join(SUBTITLE_CACHE_DIR, f"{safe_id}.vtt")
     if os.path.exists(cached_vtt):
@@ -570,22 +622,35 @@ def extract_embedded_subtitle_vtt(movie_id, file_path):
             if os.path.getsize(cached_vtt) > 50:
                 with open(cached_vtt, 'r', encoding='utf-8', errors='ignore') as f:
                     return f.read()
-            elif os.path.getsize(cached_vtt) <= 50:
-                # Corrupted or placeholder cache, remove to allow re-extraction
-                try:
-                    os.remove(cached_vtt)
-                except OSError:
-                    pass
+            else:
+                try: os.remove(cached_vtt)
+                except OSError: pass
         except Exception:
             pass
+
+    if not file_path:
+        return "WEBVTT\n\n"
+
+    ffmpeg_input = file_path
+    is_remote_url = False
+    if not os.path.exists(file_path):
+        try:
+            from nas_connector import nas_manager
+            remote_url = nas_manager.get_webapi_download_url(file_path)
+            if not remote_url:
+                return "WEBVTT\n\n"
+            ffmpeg_input = remote_url
+            is_remote_url = True
+        except Exception:
+            return "WEBVTT\n\n"
 
     temp_vtt = f"{cached_vtt}.{threading.get_ident()}.tmp"
     try:
         # First probe for specific subtitle stream (prefer 'tha' language if labeled)
         map_target = '0:s:0'
         try:
-            probe_cmd = ['ffprobe', '-v', 'error', '-show_entries', 'stream=index:stream_tags=language', '-select_streams', 's', '-of', 'json', file_path]
-            res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=8)
+            probe_cmd = ['ffprobe', '-v', 'error', '-show_entries', 'stream=index:stream_tags=language', '-select_streams', 's', '-of', 'json', ffmpeg_input]
+            res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=15 if is_remote_url else 8)
             if res.returncode == 0:
                 data = json.loads(res.stdout)
                 streams = data.get('streams', [])
@@ -599,7 +664,7 @@ def extract_embedded_subtitle_vtt(movie_id, file_path):
 
         cmd = [
             'ffmpeg', '-y',
-            '-i', file_path,
+            '-i', ffmpeg_input,
             '-map', map_target,
             '-c:s', 'webvtt',
             temp_vtt
