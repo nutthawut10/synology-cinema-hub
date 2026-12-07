@@ -301,7 +301,8 @@ class HLSStreamManager:
                     '-ac', '2',
                     '-hls_time', '4',
                     '-hls_list_size', '0',
-                    '-hls_flags', 'temp_file',
+                    '-hls_playlist_type', 'event',
+                    '-hls_flags', 'temp_file+independent_segments',
                     '-hls_segment_filename', os.path.join(movie_hls_dir, 'seg-%d.ts'),
                     '-f', 'hls',
                     m3u8_path

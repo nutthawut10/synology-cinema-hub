@@ -279,12 +279,15 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
             let hlsMediaRetries = 0;
 
             hlsInstance = new Hls({
+                startPosition: 0,
                 maxBufferLength: isMobileDevice ? 120 : 300,
                 maxMaxBufferLength: isMobileDevice ? 180 : 600,
                 backBufferLength: isMobileDevice ? 30 : 60,
                 maxBufferSize: (isMobileDevice ? 80 : 300) * 1024 * 1024,
                 maxBufferHole: 0.5,
                 highBufferWatchdogPeriod: 2,
+                nudgeOffset: 0.15,
+                nudgeMaxRetry: 8,
                 enableWorker: true,
                 startFragPrefetch: !isMobileDevice
             });
@@ -455,7 +458,7 @@ function seekToTime(targetSec) {
     const clampedSec = Math.max(0, dur > 0 ? Math.min(dur - 0.5, targetSec) : targetSec);
 
     if (currentActiveMode === 'remux') {
-        initVideoStream(clampedSec, !video.paused);
+        initVideoStream(clampedSec, userIntendedPlay || !video.paused);
         return;
     }
 
@@ -469,7 +472,7 @@ function seekToTime(targetSec) {
             try { video.currentTime = localTarget; } catch (e) {}
         } else {
             showPlayerNotice(`กำลังข้ามไปที่ ${formatSeconds(clampedSec)}...`);
-            initVideoStream(clampedSec, !video.paused);
+            initVideoStream(clampedSec, userIntendedPlay || !video.paused);
         }
         return;
     }
@@ -635,9 +638,15 @@ function setupPlayerEvents() {
             return;
         }
 
-        // If browser transiently paused during Galaxy Z Fold 7 fold/unfold resize while user intended play
-        if (userIntendedPlay && !document.hidden && (Date.now() - lastViewportChangeMs) < 2200) {
-            scheduleFoldAutoResume(260);
+        // Auto-resume ANY unintended OS/Fold/HLS pause while user still intends playback
+        if (userIntendedPlay && !document.hidden) {
+            const nowMs = Date.now();
+            if (!window._autoResumeTimestamps) window._autoResumeTimestamps = [];
+            window._autoResumeTimestamps = window._autoResumeTimestamps.filter((t) => nowMs - t < 15000);
+            if (window._autoResumeTimestamps.length < 4) {
+                window._autoResumeTimestamps.push(nowMs);
+                scheduleFoldAutoResume(300);
+            }
         }
     });
 
@@ -785,7 +794,22 @@ function initPlaybackWatchdog() {
     if (watchdogInterval) clearInterval(watchdogInterval);
     watchdogInterval = setInterval(() => {
         if (!video || !movieId || document.hidden || isScrubbing) return;
-        if (!userIntendedPlay || video.paused || video.ended) return;
+        if (!userIntendedPlay || explicitUserPause || video.ended) return;
+
+        // Recover if OS/Fold/browser silently paused video while user still intends play
+        if (video.paused) {
+            if (video.readyState >= 2) {
+                const nowP = Date.now();
+                if (!window._autoResumeTimestamps) window._autoResumeTimestamps = [];
+                window._autoResumeTimestamps = window._autoResumeTimestamps.filter((t) => nowP - t < 15000);
+                if (window._autoResumeTimestamps.length < 4) {
+                    window._autoResumeTimestamps.push(nowP);
+                    resumeAudioContextIfNeeded();
+                    video.play().catch(() => {});
+                }
+            }
+            return;
+        }
 
         const now = Date.now();
         const curRaw = video.currentTime || 0;
