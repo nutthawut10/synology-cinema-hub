@@ -4859,15 +4859,28 @@ body.lights-off .fab-scroll-top:hover {
   }
 }
 
-/* 10c. Galaxy Z Fold 7 — Cover Screen (<= 430px) — Full-Bleed 16:9 & >= 44px Controls */
+/* 10c. Galaxy Z Fold 7 — Cover Screen (<= 430px) — YouTube/Apple TV+ Mobile Experience */
 @media screen and (max-width: 430px) {
-  body.page-player .player-layout {
-    margin-top: 8px;
-    gap: 14px;
+  body.page-player .site-header {
+    height: 50px;
   }
 
-  /* Full-bleed edge-to-edge 16:9 video stage on Cover Screen */
+  body.page-player .player-header-inner {
+    height: 50px;
+    padding: 0 10px;
+    gap: 8px;
+  }
+
+  body.page-player .player-layout {
+    margin-top: 0;
+    gap: 12px;
+  }
+
+  /* Sticky Full-Bleed Edge-to-Edge 16:9 Video Stage on Fold 7 Cover Screen */
   body.page-player .video-stage {
+    position: sticky;
+    top: 50px;
+    z-index: 25;
     width: calc(100% + 24px);
     max-width: none;
     margin-left: -12px;
@@ -4876,20 +4889,37 @@ body.lights-off .fab-scroll-top:hover {
     border-radius: 0;
     border-left: none;
     border-right: none;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
   }
 
+  body.page-player.lights-off .video-stage,
+  body.page-player .video-stage:fullscreen,
+  body.page-player .video-stage:-webkit-full-screen {
+    position: relative;
+    top: auto;
+  }
+
+  /* Compact Buffer Pill */
+  body.page-player .buffer-indicator-pill {
+    top: 8px;
+    left: 8px;
+    padding: 3px 8px;
+    font-size: 10px;
+  }
+
+  /* Clean Non-Crowded Video Controls Overlay */
   body.page-player .yt-controls-gradient {
-    height: 118px;
+    height: 84px;
   }
 
   body.page-player .yt-timeline-container {
-    min-height: 36px;
-    padding: 14px 12px 8px;
+    min-height: 28px;
+    padding: 10px 12px 4px;
   }
 
   body.page-player .yt-controls-bar {
-    padding: 0 6px 8px;
-    gap: 2px;
+    padding: 0 8px 6px;
+    gap: 4px;
   }
 
   body.page-player .yt-controls-left,
@@ -4897,32 +4927,148 @@ body.lights-off .fab-scroll-top:hover {
     gap: 2px;
   }
 
+  body.page-player .yt-volume-slider {
+    display: none !important;
+  }
+
   body.page-player .yt-control-btn {
-    width: 44px;
-    height: 44px;
-    min-width: 44px;
-    min-height: 44px;
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
+    border-radius: 10px;
   }
 
   body.page-player .yt-time-display {
     font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
     margin-left: 2px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.42);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    white-space: nowrap;
   }
 
-  /* Smooth Pro Tools & Variants scrolling with >= 44px touch targets */
+  /* Sleek Frosted Resume Banner */
+  body.page-player .resume-prompt-banner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 12px;
+    margin-top: 8px;
+    border-radius: 14px;
+    font-size: 12.5px;
+  }
+
+  body.page-player .resume-banner-actions {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px;
+    width: 100%;
+  }
+
+  body.page-player .resume-banner-actions .btn {
+    min-height: 38px;
+    justify-content: center;
+    border-radius: 10px;
+  }
+
+  /* YouTube-Mobile Horizontal Scroll Pill Strip for Movie Actions & Stream Modes */
+  body.page-player .player-meta-section {
+    margin-top: 10px !important;
+    padding: 12px;
+    border-radius: 16px;
+  }
+
+  body.page-player .player-movie-title {
+    font-size: 15.5px;
+    line-height: 1.42;
+    margin-bottom: 10px;
+  }
+
+  body.page-player .player-action-btns {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    scroll-snap-type: x proximity;
+    gap: 7px;
+    width: 100%;
+    padding-bottom: 2px;
+  }
+
+  body.page-player .player-action-btns::-webkit-scrollbar {
+    display: none;
+  }
+
+  body.page-player .player-action-btns .btn {
+    flex: 0 0 auto;
+    min-height: 38px;
+    padding: 0 13px;
+    border-radius: 999px;
+    font-size: 12px;
+    white-space: nowrap;
+    scroll-snap-align: start;
+  }
+
+  body.page-player .player-info-strip {
+    font-size: 12px;
+    gap: 6px 12px;
+    padding: 10px 0;
+  }
+
+  body.page-player .player-stream-row {
+    padding-top: 8px;
+    gap: 8px;
+  }
+
+  body.page-player .player-stream-btns {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    gap: 6px;
+    width: 100%;
+    align-items: center;
+  }
+
+  body.page-player .player-stream-btns::-webkit-scrollbar {
+    display: none;
+  }
+
+  body.page-player .player-stream-btns .btn,
+  body.page-player .player-stream-btns .deck-label {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* Smooth Pro Tools & Variants scrolling with clean 40px iOS pills */
+  body.page-player .pro-deck-modern {
+    padding: 10px;
+    gap: 8px;
+  }
+
+  body.page-player .pro-section-card,
+  body.page-player .pro-tile {
+    padding: 10px;
+    border-radius: 13px;
+  }
+
   body.page-player .pro-seek-strip,
   body.page-player .variants-btn-group {
     scroll-snap-type: x proximity;
     overscroll-behavior-x: contain;
     -webkit-overflow-scrolling: touch;
-    padding-bottom: 4px;
+    padding-bottom: 2px;
   }
 
   body.page-player .pro-seek-strip .pro-pill-btn,
   body.page-player .variant-pill-btn {
-    min-height: 44px;
+    min-height: 40px;
     scroll-snap-align: start;
   }
 
@@ -4932,11 +5078,32 @@ body.lights-off .fab-scroll-top:hover {
   body.page-player .pro-pill-btn,
   body.page-player .pro-marker-btn,
   body.page-player .deck-toggle-bar {
-    min-height: 44px;
+    min-height: 40px;
   }
 
   body.page-player .pro-segmented {
-    height: 44px;
+    height: 40px;
+  }
+
+  body.page-player .pro-action-wrap {
+    gap: 6px;
+  }
+
+  body.page-player .pro-action-wrap > .pro-pill-btn {
+    flex: 1 1 auto;
+  }
+
+  /* Clean Compact Up Next Cards on Cover Screen */
+  body.page-player .related-card {
+    padding: 8px;
+    gap: 10px;
+    border-radius: 13px;
+  }
+
+  body.page-player .related-thumb {
+    width: 120px;
+    min-width: 120px;
+    border-radius: 9px;
   }
 }
 
@@ -4948,11 +5115,19 @@ body.lights-off .fab-scroll-top:hover {
   }
 
   body.page-player .yt-controls-bar {
-    padding: 0 4px 6px;
+    padding: 0 5px 6px;
+  }
+
+  body.page-player .yt-control-btn {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
   }
 
   body.page-player .yt-time-display {
     font-size: 10px;
+    padding: 2px 6px;
   }
 }
 
