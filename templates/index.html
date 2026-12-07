@@ -185,12 +185,25 @@
         <section id="continue-watching-section" class="continue-watching-section" style="display:none;">
             <div class="section-header">
                 <div class="section-title">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="var(--accent)"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="var(--accent)" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                     <span>กำลังดูค้างอยู่ (Continue Watching)</span>
                     <span id="continue-count-badge" class="badge-count" style="font-size:11px; padding:2px 7px; background:var(--accent-soft); color:#fff; border-radius:999px;">0</span>
                 </div>
             </div>
             <div id="continue-watching-container" class="continue-watching-scroll">
+                <!-- Loaded dynamically by app.js -->
+            </div>
+        </section>
+
+        <!-- Recommended For You Horizontal Rail -->
+        <section id="recommended-section" class="recommended-section" style="display:none;" aria-label="แนะนำสำหรับคุณ">
+            <div class="section-header">
+                <div class="section-title">
+                    <span aria-hidden="true">✨</span>
+                    <span>แนะนำสำหรับคุณ (Recommended For You)</span>
+                </div>
+            </div>
+            <div id="recommended-grid" class="recommended-rail">
                 <!-- Loaded dynamically by app.js -->
             </div>
         </section>
@@ -491,6 +504,26 @@
                     </div>
                 </div>
                 <button type="button" class="modal-close-btn" onclick="closeProfileModal()" aria-label="ปิดหน้าต่างโปรไฟล์">✕</button>
+            </div>
+
+            <!-- Personal Viewing Insights Grid -->
+            <div id="profile-stats-grid" class="profile-stats-grid" aria-label="สถิติการรับชมส่วนตัว">
+                <div class="profile-stat-tile">
+                    <div id="pstat-watched" class="profile-stat-val">-</div>
+                    <div class="profile-stat-lbl">ดูแล้ว (เรื่อง)</div>
+                </div>
+                <div class="profile-stat-tile">
+                    <div id="pstat-hours" class="profile-stat-val">-</div>
+                    <div class="profile-stat-lbl">ชั่วโมงรับชม</div>
+                </div>
+                <div class="profile-stat-tile">
+                    <div id="pstat-favs" class="profile-stat-val">-</div>
+                    <div class="profile-stat-lbl">รายการโปรด</div>
+                </div>
+                <div class="profile-stat-tile">
+                    <div id="pstat-top-actress" class="profile-stat-val">-</div>
+                    <div class="profile-stat-lbl">นางเอกคนโปรด</div>
+                </div>
             </div>
 
             <div class="form-group" style="margin-bottom:14px;">

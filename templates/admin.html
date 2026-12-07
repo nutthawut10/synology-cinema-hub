@@ -204,7 +204,7 @@
                             <a href="/api/admin/backup/export-json" class="btn btn-sm">Export JSON</a>
                             <label class="btn btn-sm" style="cursor:pointer;">
                                 <span>Import JSON</span>
-                                <input type="file" accept=".json" style="display:none;" onchange="importUserBackupJson(this)">
+                                <input type="file" accept=".json" aria-label="นำเข้าไฟล์สำรองข้อมูล JSON" style="display:none;" onchange="importUserBackupJson(this)">
                             </label>
                         </div>
                     </div>
@@ -324,7 +324,7 @@
 
                 <div class="form-grid" style="margin-bottom:18px;">
                     <div class="form-group">
-                        <label class="form-label">โหมดการเชื่อมต่อหลัก (Connection Mode)</label>
+                        <label class="form-label" for="cfg-nas-mode">โหมดการเชื่อมต่อหลัก (Connection Mode)</label>
                         <select id="cfg-nas-mode" class="form-input">
                             <option value="auto">Auto Hybrid (ใช้ SMB/Mount ก่อน และสำรองด้วย Synology WebAPI)</option>
                             <option value="local">Local / SMB Mounted Drive (เร็วที่สุดสำหรับการสตรีมไฟล์ใหญ่)</option>
@@ -345,22 +345,22 @@
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">Path โฟลเดอร์หนังบนเครื่องเซิร์ฟเวอร์นี้ (Local / Mapped Drive / Linux Mount)</label>
+                        <label class="form-label" for="cfg-nas-local-path">Path โฟลเดอร์หนังบนเครื่องเซิร์ฟเวอร์นี้ (Local / Mapped Drive / Linux Mount)</label>
                         <input id="cfg-nas-local-path" class="form-input" type="text" placeholder="Z:\Bittorrent\Movie\Japan หรือ /mnt/synology/Japan">
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">Network UNC Path สำรอง (สำหรับ Windows Server)</label>
+                        <label class="form-label" for="cfg-nas-unc-path">Network UNC Path สำรอง (สำหรับ Windows Server)</label>
                         <input id="cfg-nas-unc-path" class="form-input" type="text" placeholder="\\192.168.0.19\Share File\Bittorrent\Movie\Japan">
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">Synology DSM Username (สำหรับโหมด WebAPI หรือทดสอบสิทธิ์)</label>
+                        <label class="form-label" for="cfg-nas-username">Synology DSM Username (สำหรับโหมด WebAPI หรือทดสอบสิทธิ์)</label>
                         <input id="cfg-nas-username" class="form-input" type="text" placeholder="เช่น admin">
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">Synology DSM Password</label>
+                        <label class="form-label" for="cfg-nas-password">Synology DSM Password</label>
                         <input id="cfg-nas-password" class="form-input" type="password" placeholder="รหัสผ่านเข้า Synology DSM">
                     </div>
 
@@ -370,7 +370,7 @@
                     </div>
 
                     <div class="form-group" style="grid-column: 1 / -1;">
-                        <label class="form-label">Shared Folder Path บน Synology File Station (สำหรับ WebAPI)</label>
+                        <label class="form-label" for="cfg-nas-share-path">Shared Folder Path บน Synology File Station (สำหรับ WebAPI)</label>
                         <div style="display:flex; gap:8px; flex-wrap:wrap;">
                             <input id="cfg-nas-share-path" class="form-input" type="text" placeholder="/Share File/Bittorrent/Movie/Japan" style="flex:1; min-width:180px;">
                             <button type="button" class="btn" onclick="testSynologyWebApi()">ทดสอบล็อกอิน WebAPI &amp; ดึงรายชื่อ Share Folder</button>
@@ -396,7 +396,7 @@
 
                 <div class="form-grid" style="margin-bottom:16px;">
                     <div class="form-group">
-                        <label class="form-label">สถานะการทำงาน (Auto-Scan Status)</label>
+                        <label class="form-label" for="cfg-autoscan-enabled">สถานะการทำงาน (Auto-Scan Status)</label>
                         <select id="cfg-autoscan-enabled" class="form-input">
                             <option value="1">เปิดใช้งานการสแกนอัตโนมัติ (Enabled)</option>
                             <option value="0">ปิดการทำงาน (Manual Only)</option>
@@ -404,7 +404,7 @@
                     </div>
 
                     <div class="form-group">
-                        <label class="form-label">ความถี่ในการสแกนดึงข้อมูลใหม่ (Interval)</label>
+                        <label class="form-label" for="cfg-autoscan-interval">ความถี่ในการสแกนดึงข้อมูลใหม่ (Interval)</label>
                         <select id="cfg-autoscan-interval" class="form-input">
                             <option value="15">ทุกๆ 15 นาที</option>
                             <option value="30">ทุกๆ 30 นาที</option>
@@ -674,23 +674,23 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
 
             <div class="form-grid" style="margin-bottom:14px;">
                 <div class="form-group">
-                    <label class="form-label">รหัสหนัง (JAV Code)</label>
+                    <label class="form-label" for="edit-code">รหัสหนัง (JAV Code)</label>
                     <input id="edit-code" class="form-input" type="text">
                 </div>
                 <div class="form-group">
-                    <label class="form-label">ชื่อนางเอก (Actress)</label>
+                    <label class="form-label" for="edit-actress">ชื่อนางเอก (Actress)</label>
                     <input id="edit-actress" class="form-input" type="text">
                 </div>
                 <div class="form-group" style="grid-column: 1 / -1;">
-                    <label class="form-label">ชื่อเรื่อง (Title)</label>
+                    <label class="form-label" for="edit-title">ชื่อเรื่อง (Title)</label>
                     <input id="edit-title" class="form-input" type="text">
                 </div>
                 <div class="form-group">
-                    <label class="form-label">หมวดหมู่ / Set</label>
+                    <label class="form-label" for="edit-collection">หมวดหมู่ / Set</label>
                     <input id="edit-collection" class="form-input" type="text">
                 </div>
                 <div class="form-group">
-                    <label class="form-label">ความคมชัด (Quality)</label>
+                    <label class="form-label" for="edit-quality">ความคมชัด (Quality)</label>
                     <select id="edit-quality" class="form-input">
                         <option value="4K Ultra HD">4K Ultra HD</option>
                         <option value="1080p FHD">1080p FHD</option>
@@ -706,7 +706,7 @@ sudo mount -t cifs "//192.168.0.19/Share File" /mnt/synology -o username=USER,pa
                     <input id="edit-tags" class="form-input" type="text" placeholder="เช่น นมใหญ่, ออนเซ็น, พี่สาว">
                 </div>
                 <div class="form-group" style="grid-column: 1 / -1;">
-                    <label class="form-label">เรื่องย่อ / รายละเอียด (Description)</label>
+                    <label class="form-label" for="edit-description">เรื่องย่อ / รายละเอียด (Description)</label>
                     <textarea id="edit-description" class="form-input" rows="3" style="height:auto; padding:8px 10px; resize:vertical;" placeholder="เรื่องย่อหรือรายละเอียดของภาพยนตร์..."></textarea>
                 </div>
             </div>

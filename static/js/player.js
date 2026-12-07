@@ -52,6 +52,11 @@ const diagEvents = [];
 // Screen Wake Lock sentinel
 let wakeLockSentinel = null;
 
+// Sleep Timer state
+let sleepTimerInterval = null;
+let sleepTimerEndMs = 0;
+let sleepTimerMode = ''; // '' | 'countdown' | 'end'
+
 // Shared touch-gesture coordination (prevents swipe/scrub from accidentally triggering taps)
 let isVerticalSwiping = false;
 let lastSwipeEndMs = 0;
@@ -918,6 +923,15 @@ function setupPlayerEvents() {
         abortActivePreloader(0);
         releaseWakeLock();
         updateMediaSessionState('none');
+        if (sleepTimerMode === 'end') {
+            clearSleepTimerState(true);
+            explicitUserPause = true;
+            userIntendedPlay = false;
+            lastPauseReason = 'sleep-timer-end';
+            logPlayerDiag('sleep-timer', 'end-of-video -> stopped');
+            showPlayerNotice('🌙 จบเรื่องนี้แล้ว — หยุดเล่นตาม Sleep Timer');
+            return;
+        }
         triggerAutoPlayNextCountdown();
     });
 
@@ -926,6 +940,7 @@ function setupPlayerEvents() {
         if (bufferMonitorInterval) clearInterval(bufferMonitorInterval);
         if (watchdogInterval) clearInterval(watchdogInterval);
         if (debugHudInterval) clearInterval(debugHudInterval);
+        if (sleepTimerInterval) clearInterval(sleepTimerInterval);
         if (hlsReconnectTimer) clearTimeout(hlsReconnectTimer);
         if (recoveryReconnectTimer) clearTimeout(recoveryReconnectTimer);
         if (viewportResumeTimer) clearTimeout(viewportResumeTimer);
@@ -2179,7 +2194,100 @@ function cancelAutoPlayNext() {
     if (overlay) overlay.style.display = 'none';
 }
 
+function clearSleepTimerState(resetSelect = false) {
+    if (sleepTimerInterval) {
+        clearInterval(sleepTimerInterval);
+        sleepTimerInterval = null;
+    }
+    sleepTimerEndMs = 0;
+    sleepTimerMode = '';
+    const badge = $id('sleep-timer-badge');
+    if (badge) {
+        badge.style.display = 'none';
+        badge.innerText = '';
+    }
+    if (resetSelect) {
+        const sel = $id('sleep-timer-select');
+        if (sel) sel.value = '';
+    }
+}
+
+function updateSleepTimerBadge() {
+    const badge = $id('sleep-timer-badge');
+    if (!badge) return;
+
+    if (sleepTimerMode === 'end') {
+        badge.innerText = '🌙 จบเรื่องนี้';
+        badge.style.display = 'inline-flex';
+        return;
+    }
+
+    if (sleepTimerMode === 'countdown' && sleepTimerEndMs > 0) {
+        const remSec = Math.max(0, Math.ceil((sleepTimerEndMs - Date.now()) / 1000));
+        if (remSec <= 0) {
+            clearSleepTimerState(true);
+            explicitUserPause = true;
+            userIntendedPlay = false;
+            lastPauseReason = 'sleep-timer';
+            if (video && !video.paused) {
+                video.pause();
+            }
+            logPlayerDiag('sleep-timer', 'expired -> paused');
+            showPlayerNotice('🌙 ครบเวลา Sleep Timer แล้ว — หยุดเล่นอัตโนมัติ');
+            return;
+        }
+        const mins = Math.floor(remSec / 60);
+        const secs = remSec % 60;
+        const mm = String(mins).padStart(2, '0');
+        const ss = String(secs).padStart(2, '0');
+        badge.innerText = `🌙 ${mm}:${ss}`;
+        badge.style.display = 'inline-flex';
+        return;
+    }
+
+    badge.style.display = 'none';
+}
+
+function setSleepTimer(val) {
+    const raw = (val === null || val === undefined) ? '' : String(val).trim();
+    clearSleepTimerState(false);
+
+    const sel = $id('sleep-timer-select');
+    if (sel && sel.value !== raw) {
+        sel.value = raw;
+    }
+
+    if (!raw || raw === '0' || raw === 'off') {
+        if (sel) sel.value = '';
+        logPlayerDiag('sleep-timer', 'OFF');
+        showPlayerNotice('ปิด Sleep Timer แล้ว');
+        return;
+    }
+
+    if (raw === 'end') {
+        sleepTimerMode = 'end';
+        updateSleepTimerBadge();
+        logPlayerDiag('sleep-timer', 'ON (end-of-video)');
+        showPlayerNotice('🌙 ตั้ง Sleep Timer: หยุดเมื่อจบเรื่องนี้');
+        return;
+    }
+
+    const mins = parseInt(raw, 10);
+    if (!isFinite(mins) || mins <= 0) {
+        if (sel) sel.value = '';
+        return;
+    }
+
+    sleepTimerMode = 'countdown';
+    sleepTimerEndMs = Date.now() + (mins * 60 * 1000);
+    updateSleepTimerBadge();
+    sleepTimerInterval = setInterval(updateSleepTimerBadge, 1000);
+    logPlayerDiag('sleep-timer', `ON (${mins}m)`);
+    showPlayerNotice(`🌙 ตั้ง Sleep Timer: ${mins} นาที`);
+}
+
 function triggerAutoPlayNextCountdown() {
+    if (sleepTimerMode === 'end') return;
     let enabled = false;
     try { enabled = localStorage.getItem('player_autoplay_next') === 'true'; } catch (e) {}
     if (!enabled) return;

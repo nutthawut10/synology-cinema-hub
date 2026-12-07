@@ -168,6 +168,9 @@ def _invalidate_user_lib_cache(uid=None):
         keys_to_del = [k for k in _folders_cache.keys() if isinstance(k, tuple) and len(k) == 3 and k[0] == target_uid]
         for k in keys_to_del:
             _folders_cache.pop(k, None)
+        rec_keys_to_del = [k for k in _recs_cache.keys() if isinstance(k, tuple) and len(k) == 2 and k[0] == target_uid]
+        for k in rec_keys_to_del:
+            _recs_cache.pop(k, None)
 
 def admin_required(f):
     @wraps(f)
@@ -252,6 +255,7 @@ auto_scanner.start_daemon()
 _lib_cache_lock = threading.Lock()
 _stats_cache = {}         # uid -> {"ts": float, "data": dict}
 _folders_cache = {}       # (uid, req_path, sort) -> {"ts": float, "data": dict}
+_recs_cache = {}          # (uid, limit) -> {"ts": float, "data": dict}
 _movie_path_cache = {}    # movie_id -> file_path (bounded 500 entries)
 _duration_probing_ids = set()
 
@@ -259,6 +263,7 @@ def invalidate_library_caches():
     with _lib_cache_lock:
         _stats_cache.clear()
         _folders_cache.clear()
+        _recs_cache.clear()
         _movie_path_cache.clear()
 
 def probe_duration_async(movie_id, file_path):
@@ -683,6 +688,71 @@ def api_auth_change_password():
     log_security_event('PASSWORD_CHANGED', uname, f"user_id={uid}")
     return jsonify({"success": True, "message": "เปลี่ยนรหัสผ่านเรียบร้อยแล้ว"})
 
+@app.route('/api/auth/stats')
+def api_auth_stats():
+    """Return current user's personal viewing insights (works for logged-in users and default profile)."""
+    uid = get_current_user_id()
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT
+                (SELECT COUNT(*) FROM watch_history WHERE user_id = ? AND (percent > 1 OR `current_time` > 10)) as total_watched,
+                (SELECT COALESCE(SUM(
+                    CASE
+                        WHEN duration > 0 AND `current_time` > duration THEN duration
+                        WHEN `current_time` > 0 THEN `current_time`
+                        ELSE 0
+                    END
+                ), 0) FROM watch_history WHERE user_id = ?) as total_watch_sec,
+                (SELECT COUNT(*) FROM favorites WHERE user_id = ?) as favorites_count,
+                (SELECT COUNT(*) FROM saved_clips WHERE user_id = ?) as saved_count,
+                (SELECT COUNT(*) FROM playlists WHERE user_id = ?) as playlists_count
+        """, (uid, uid, uid, uid, uid))
+        row = cursor.fetchone() or {}
+        total_watched = int(row.get('total_watched') or 0)
+        total_watch_sec = float(row.get('total_watch_sec') or 0.0)
+        watch_hours = round(total_watch_sec / 3600.0, 1)
+        favorites_count = int(row.get('favorites_count') or 0)
+        saved_count = int(row.get('saved_count') or 0)
+        playlists_count = int(row.get('playlists_count') or 0)
+
+        cursor.execute("""
+            SELECT actress, SUM(score) as total_score
+            FROM (
+                SELECT m.actress, 3 as score
+                FROM favorites f
+                JOIN movies m ON f.movie_id = m.id
+                WHERE f.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND m.actress IS NOT NULL AND m.actress != '' AND m.actress != 'Unknown Actress'
+                UNION ALL
+                SELECT m.actress, 2 as score
+                FROM watch_history h
+                JOIN movies m ON h.movie_id = m.id
+                WHERE h.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND (h.percent > 1 OR h.`current_time` > 10)
+                  AND m.actress IS NOT NULL AND m.actress != '' AND m.actress != 'Unknown Actress'
+            ) t
+            GROUP BY actress
+            ORDER BY total_score DESC
+            LIMIT 1
+        """, (uid, uid))
+        top_row = cursor.fetchone()
+        top_actress = (top_row.get('actress') or '') if top_row else ''
+    finally:
+        conn.close()
+
+    return jsonify({
+        "success": True,
+        "user_id": uid,
+        "total_watched": total_watched,
+        "watch_hours": watch_hours,
+        "favorites_count": favorites_count,
+        "saved_count": saved_count,
+        "playlists_count": playlists_count,
+        "top_actress": top_actress
+    })
+
 @app.route('/api/admin/users', methods=['GET'])
 @admin_required
 def api_admin_users():
@@ -988,7 +1058,7 @@ def api_stats():
                COALESCE(SUM(CASE WHEN has_sub_thai = 1 THEN 1 ELSE 0 END), 0) as total_sub_thai,
                COALESCE(SUM(CASE WHEN is_uncensored = 1 THEN 1 ELSE 0 END), 0) as total_uncensored
         FROM movies
-        WHERE is_hidden = 0
+        WHERE COALESCE(is_hidden, 0) = 0
         """)
         row = cursor.fetchone() or {}
         total_movies = int(row.get('total') or 0)
@@ -1011,10 +1081,10 @@ def api_stats():
         total_saved = int(cnt_row.get('total_saved') or 0)
         total_history = int(cnt_row.get('total_history') or 0)
 
-        cursor.execute("SELECT extension, COUNT(*) as count FROM movies GROUP BY extension ORDER BY count DESC")
+        cursor.execute("SELECT extension, COUNT(*) as count FROM movies WHERE COALESCE(is_hidden, 0) = 0 GROUP BY extension ORDER BY count DESC")
         formats = [dict(r) for r in cursor.fetchall()]
 
-        cursor.execute("SELECT quality, COUNT(*) as count FROM movies GROUP BY quality ORDER BY count DESC")
+        cursor.execute("SELECT quality, COUNT(*) as count FROM movies WHERE COALESCE(is_hidden, 0) = 0 GROUP BY quality ORDER BY count DESC")
         qualities = [dict(r) for r in cursor.fetchall()]
     finally:
         conn.close()
@@ -1067,7 +1137,7 @@ def api_folders():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("""
+        folder_sql = """
         SELECT m.*,
                CASE WHEN f.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
                CASE WHEN s.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_saved,
@@ -1077,8 +1147,16 @@ def api_folders():
         LEFT JOIN saved_clips s ON m.id = s.movie_id AND s.user_id = ?
         LEFT JOIN watch_history h ON m.id = h.movie_id AND h.user_id = ?
         WHERE COALESCE(m.is_hidden, 0) = 0
-        ORDER BY COALESCE(m.file_mtime, 0) DESC, m.code ASC
-        """, (uid, uid, uid))
+        """
+        folder_params = [uid, uid, uid]
+        if req_path:
+            escaped_fp = req_path.replace('!', '!!').replace('%', '!%').replace('_', '!_')
+            win_prefix = escaped_fp.replace('/', '\\') + '\\%'
+            unix_prefix = escaped_fp + '/%'
+            folder_sql += " AND (m.rel_path LIKE ? ESCAPE '!' OR m.rel_path LIKE ? ESCAPE '!')"
+            folder_params.extend([win_prefix, unix_prefix])
+        folder_sql += " ORDER BY COALESCE(m.file_mtime, 0) DESC, m.code ASC"
+        cursor.execute(folder_sql, folder_params)
         all_rows = cursor.fetchall()
     finally:
         conn.close()
@@ -1258,8 +1336,9 @@ def api_movies():
         query += " AND COALESCE(m.is_hidden, 0) = 0"
     
     if search:
-        query += " AND (m.code LIKE ? OR m.title LIKE ? OR m.actress LIKE ? OR m.folder_name LIKE ? OR m.tags LIKE ?)"
-        like_term = f"%{search}%"
+        escaped_s = search.replace('!', '!!').replace('%', '!%').replace('_', '!_')
+        query += " AND (m.code LIKE ? ESCAPE '!' OR m.title LIKE ? ESCAPE '!' OR m.actress LIKE ? ESCAPE '!' OR m.folder_name LIKE ? ESCAPE '!' OR m.tags LIKE ? ESCAPE '!')"
+        like_term = f"%{escaped_s}%"
         params.extend([like_term, like_term, like_term, like_term, like_term])
         
     if actress:
@@ -1423,13 +1502,216 @@ def api_movies_random():
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute(f"SELECT id, code, title, actress FROM movies WHERE {' AND '.join(where)} ORDER BY RAND() LIMIT 1", params)
-        row = cursor.fetchone()
+        where_sql = ' AND '.join(where)
+        cursor.execute(f"SELECT COUNT(*) as cnt FROM movies WHERE {where_sql}", params)
+        cnt_row = cursor.fetchone() or {}
+        total_matches = int(cnt_row.get('cnt') or 0)
+        row = None
+        if total_matches > 0:
+            rand_offset = random.randint(0, total_matches - 1)
+            cursor.execute(
+                f"SELECT id, code, title, actress FROM movies WHERE {where_sql} LIMIT 1 OFFSET ?",
+                params + [rand_offset]
+            )
+            row = cursor.fetchone()
     finally:
         conn.close()
     if not row:
         return jsonify({"success": False, "error": "ไม่พบภาพยนตร์ที่ตรงเงื่อนไข"}), 404
     return jsonify({"success": True, "movie": dict(row)})
+
+@app.route('/api/recommendations')
+def api_recommendations():
+    """Per-user personalized recommendations (up to 12 visible movies)."""
+    uid = get_current_user_id()
+    limit = min(24, max(4, safe_int(request.args.get('limit'), 12)))
+    cache_key = (uid, limit)
+    now = time.time()
+    with _lib_cache_lock:
+        cached = _recs_cache.get(cache_key)
+        if cached and (now - cached["ts"]) < 30.0:
+            return jsonify(cached["data"])
+
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+
+        # 1. Top actresses for this user (favorites=3, watch_history=2, saved_clips=1)
+        cursor.execute("""
+            SELECT actress, SUM(score) as total_score
+            FROM (
+                SELECT m.actress, 3 as score
+                FROM favorites f
+                JOIN movies m ON f.movie_id = m.id
+                WHERE f.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND m.actress IS NOT NULL AND m.actress != '' AND m.actress != 'Unknown Actress'
+                UNION ALL
+                SELECT m.actress, 2 as score
+                FROM watch_history h
+                JOIN movies m ON h.movie_id = m.id
+                WHERE h.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND (h.percent > 1 OR h.`current_time` > 10)
+                  AND m.actress IS NOT NULL AND m.actress != '' AND m.actress != 'Unknown Actress'
+                UNION ALL
+                SELECT m.actress, 1 as score
+                FROM saved_clips s
+                JOIN movies m ON s.movie_id = m.id
+                WHERE s.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND m.actress IS NOT NULL AND m.actress != '' AND m.actress != 'Unknown Actress'
+            ) t
+            GROUP BY actress
+            ORDER BY total_score DESC
+            LIMIT 5
+        """, (uid, uid, uid))
+        top_actresses = [r['actress'] for r in cursor.fetchall() if r.get('actress')]
+
+        # 2. Top collections for this user
+        cursor.execute("""
+            SELECT collection, SUM(score) as total_score
+            FROM (
+                SELECT m.collection, 3 as score
+                FROM favorites f
+                JOIN movies m ON f.movie_id = m.id
+                WHERE f.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND m.collection IS NOT NULL AND m.collection != ''
+                UNION ALL
+                SELECT m.collection, 2 as score
+                FROM watch_history h
+                JOIN movies m ON h.movie_id = m.id
+                WHERE h.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND (h.percent > 1 OR h.`current_time` > 10)
+                  AND m.collection IS NOT NULL AND m.collection != ''
+                UNION ALL
+                SELECT m.collection, 1 as score
+                FROM saved_clips s
+                JOIN movies m ON s.movie_id = m.id
+                WHERE s.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
+                  AND m.collection IS NOT NULL AND m.collection != ''
+            ) t
+            GROUP BY collection
+            ORDER BY total_score DESC
+            LIMIT 4
+        """, (uid, uid, uid))
+        top_collections = [r['collection'] for r in cursor.fetchall() if r.get('collection')]
+
+        recommendations = []
+        seen_ids = set()
+        seen_codes = set()
+
+        def _append_candidates(rows, reason_fn, max_to_add, per_actress_cap=None):
+            added = 0
+            actress_counts = {}
+            for r in rows:
+                if len(recommendations) >= limit or added >= max_to_add:
+                    break
+                mid = r['id']
+                code_key = (r.get('code') or '').strip().upper()
+                if mid in seen_ids or (code_key and code_key in seen_codes):
+                    continue
+                if per_actress_cap is not None:
+                    act = r.get('actress') or ''
+                    if act and actress_counts.get(act, 0) >= per_actress_cap:
+                        continue
+                    if act:
+                        actress_counts[act] = actress_counts.get(act, 0) + 1
+                item = dict(r)
+                item['reason'] = reason_fn(item)
+                recommendations.append(item)
+                seen_ids.add(mid)
+                if code_key:
+                    seen_codes.add(code_key)
+                added += 1
+
+        base_select = """
+            SELECT m.id, m.code, m.title, m.actress, m.collection, m.quality,
+                   m.has_sub_thai, m.is_uncensored, m.duration_sec, m.views,
+                   m.rating, m.file_date, m.file_mtime, m.size_fmt,
+                   CASE WHEN f.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_favorite,
+                   CASE WHEN s.movie_id IS NOT NULL THEN 1 ELSE 0 END as is_saved,
+                   COALESCE(h.percent, 0) as watch_percent
+            FROM movies m
+            LEFT JOIN favorites f ON m.id = f.movie_id AND f.user_id = ?
+            LEFT JOIN saved_clips s ON m.id = s.movie_id AND s.user_id = ?
+            LEFT JOIN watch_history h ON m.id = h.movie_id AND h.user_id = ?
+        """
+
+        # 3. Recommend unwatched or <80%-watched movies from top actresses
+        if top_actresses:
+            ph = ",".join(["?"] * len(top_actresses))
+            cursor.execute(f"""
+                {base_select}
+                WHERE COALESCE(m.is_hidden, 0) = 0
+                  AND m.actress IN ({ph})
+                  AND (h.movie_id IS NULL OR COALESCE(h.percent, 0) < 80)
+                ORDER BY COALESCE(m.views, 0) DESC, COALESCE(m.file_mtime, 0) DESC
+                LIMIT 40
+            """, [uid, uid, uid] + top_actresses)
+            actress_cap = 3 if len(top_actresses) >= 2 else 6
+            _append_candidates(
+                cursor.fetchall(),
+                lambda _: "จากนางเอกที่คุณชอบ",
+                max_to_add=max(4, limit // 2),
+                per_actress_cap=actress_cap
+            )
+
+        # 4. Recommend unwatched or <80%-watched movies from top collections
+        if top_collections and len(recommendations) < limit:
+            ph = ",".join(["?"] * len(top_collections))
+            cursor.execute(f"""
+                {base_select}
+                WHERE COALESCE(m.is_hidden, 0) = 0
+                  AND m.collection IN ({ph})
+                  AND (h.movie_id IS NULL OR COALESCE(h.percent, 0) < 80)
+                ORDER BY COALESCE(m.views, 0) DESC, COALESCE(m.file_mtime, 0) DESC
+                LIMIT 40
+            """, [uid, uid, uid] + top_collections)
+            remaining_for_col = max(3, limit - len(recommendations) - 2) if (len(recommendations) + 2 < limit) else (limit - len(recommendations))
+            _append_candidates(
+                cursor.fetchall(),
+                lambda _: "หมวดหมู่ที่ดูบ่อย",
+                max_to_add=remaining_for_col
+            )
+
+        # 5. Backfill with popular / newest unwatched or <80%-watched movies
+        if len(recommendations) < limit:
+            cursor.execute(f"""
+                {base_select}
+                WHERE COALESCE(m.is_hidden, 0) = 0
+                  AND (h.movie_id IS NULL OR COALESCE(h.percent, 0) < 80)
+                ORDER BY COALESCE(m.views, 0) DESC, COALESCE(m.file_mtime, 0) DESC
+                LIMIT 50
+            """, (uid, uid, uid))
+            _append_candidates(
+                cursor.fetchall(),
+                lambda item: "ยอดนิยมในคลัง" if int(item.get('views') or 0) > 0 else "มาใหม่ล่าสุด",
+                max_to_add=limit - len(recommendations)
+            )
+
+        # 6. Final fallback if library is small and user already watched >=80% of most movies
+        if len(recommendations) < limit:
+            cursor.execute(f"""
+                {base_select}
+                WHERE COALESCE(m.is_hidden, 0) = 0
+                ORDER BY COALESCE(m.views, 0) DESC, COALESCE(m.file_mtime, 0) DESC
+                LIMIT 30
+            """, (uid, uid, uid))
+            _append_candidates(
+                cursor.fetchall(),
+                lambda _: "ยอดนิยมในคลัง",
+                max_to_add=limit - len(recommendations)
+            )
+    finally:
+        conn.close()
+
+    payload = {
+        "recommendations": recommendations,
+        "total": len(recommendations)
+    }
+    with _lib_cache_lock:
+        if len(_recs_cache) > 200:
+            _recs_cache.clear()
+        _recs_cache[cache_key] = {"ts": time.time(), "data": payload}
+    return jsonify(payload)
 
 @app.route('/api/movie/<movie_id>')
 def api_movie_detail(movie_id):
@@ -2064,7 +2346,7 @@ def get_favorites():
         SELECT m.*, f.created_at as favorited_at, 1 as is_favorite
         FROM favorites f
         JOIN movies m ON f.movie_id = m.id
-        WHERE f.user_id = ?
+        WHERE f.user_id = ? AND COALESCE(m.is_hidden, 0) = 0
         ORDER BY f.created_at DESC
         """, (uid,))
         favs = [dict(r) for r in cursor.fetchall()]

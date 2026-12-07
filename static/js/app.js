@@ -114,6 +114,7 @@ document.addEventListener('DOMContentLoaded', () => {
     checkNasStatus();
     loadStats();
     loadContinueWatching();
+    loadRecommendations();
     loadCollections();
     loadActresses();
     loadFolderExplorer(currentFilter.folder_path);
@@ -1192,6 +1193,63 @@ async function dismissContinueWatching(e, movieId) {
     } catch (err) {}
 }
 
+// ==================== RECOMMENDED FOR YOU ====================
+
+async function loadRecommendations() {
+    const sec = $id('recommended-section');
+    const grid = $id('recommended-grid');
+    if (!sec || !grid) return;
+
+    try {
+        const res = await fetch('/api/recommendations');
+        if (!res.ok) return;
+        const data = await res.json();
+        const list = data.recommendations || data.movies || [];
+
+        if (!Array.isArray(list) || list.length === 0) {
+            sec.style.display = 'none';
+            return;
+        }
+
+        sec.style.display = 'block';
+        grid.innerHTML = list.map((m) => {
+            const safeIdUrl = encodeURIComponent(m.id);
+            const qualShort = (m.quality || '').replace(' Ultra HD', '').replace(' FHD', '').replace(' HD', '');
+            const reasonPill = m.reason
+                ? `<span class="rec-reason-pill">${escapeHtml(m.reason)}</span>`
+                : '';
+            const codeBadge = m.code
+                ? `<span class="tag tag-code rec-code">${escapeHtml(m.code)}</span>`
+                : '';
+            const qualBadge = qualShort
+                ? `<span class="tag tag-quality rec-quality">${escapeHtml(qualShort)}</span>`
+                : '';
+
+            return `
+                <a href="/player/${safeIdUrl}" class="rec-card" title="${escapeHtml(m.title)}">
+                    <div class="rec-media">
+                        <img class="rec-poster" src="/poster/${safeIdUrl}" loading="lazy" decoding="async" alt="${escapeHtml(m.title)}">
+                        <div class="rec-badges-top">
+                            ${codeBadge}
+                            ${qualBadge}
+                        </div>
+                        ${reasonPill}
+                    </div>
+                    <div class="rec-body">
+                        <div class="rec-title">${escapeHtml(m.title)}</div>
+                        <div class="rec-meta">
+                            <span class="rec-actress">${escapeHtml(m.actress || '-')}</span>
+                            ${qualShort ? `<span class="rec-qual-text">${escapeHtml(qualShort)}</span>` : ''}
+                        </div>
+                    </div>
+                </a>
+            `;
+        }).join('');
+    } catch (e) {
+        console.warn('Failed to load recommendations:', e);
+    }
+}
+
 // ==================== LOGIN MODAL ====================
 
 function openLoginModal(e) {
@@ -1776,10 +1834,30 @@ function updateProfileModalAvatarPreview(displayName, color) {
     if (displayName) preview.innerText = String(displayName).trim().charAt(0).toUpperCase() || 'U';
 }
 
+async function loadProfileStats() {
+    if (!$id('pstat-watched') && !$id('pstat-hours') && !$id('pstat-favs') && !$id('pstat-top-actress')) return;
+    try {
+        const res = await fetch('/api/auth/stats');
+        if (!res.ok) return;
+        const data = await res.json();
+        const stats = data.stats || data || {};
+        setText('pstat-watched', Number(stats.total_watched || 0).toLocaleString());
+        setText('pstat-hours', `${Number(stats.watch_hours || 0).toFixed(1)} ชม.`);
+        setText('pstat-favs', Number(stats.favorites_count || 0).toLocaleString());
+        const topActress = (stats.top_actress && String(stats.top_actress).trim())
+            ? String(stats.top_actress).trim()
+            : '-';
+        setText('pstat-top-actress', topActress);
+    } catch (e) {
+        console.warn('Failed to load profile stats:', e);
+    }
+}
+
 async function openProfileModal() {
     const modal = $id('profile-modal');
     if (!modal) return;
     modal.classList.add('open', 'is-active');
+    loadProfileStats();
 
     ['profile-cur-pass', 'profile-new-pass', 'profile-confirm-pass'].forEach((id) => {
         const el = $id(id);

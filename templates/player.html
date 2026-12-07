@@ -403,6 +403,18 @@
                                 <button type="button" id="btn-debug-hud" class="pro-pill-btn" onclick="togglePlayerDebugHud()" title="เปิด/ปิดหน้าต่างตรวจสอบสถานะการเล่น">
                                     <span>🐞 Debug HUD</span>
                                 </button>
+                                <div style="display:inline-flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                                    <label for="sleep-timer-select" style="font-size:12px; color:var(--text-secondary); white-space:nowrap;">🌙 ตั้งเวลาปิด:</label>
+                                    <select id="sleep-timer-select" class="select-control" onchange="setSleepTimer(this.value)" aria-label="ตั้งเวลาหยุดเล่นอัตโนมัติ (Sleep Timer)" style="min-height:32px; font-size:12px; padding:4px 8px;">
+                                        <option value="">ปิด</option>
+                                        <option value="15">15 นาที</option>
+                                        <option value="30">30 นาที</option>
+                                        <option value="45">45 นาที</option>
+                                        <option value="60">60 นาที</option>
+                                        <option value="end">จบเรื่องนี้</option>
+                                    </select>
+                                    <span id="sleep-timer-badge" class="sleep-timer-pill" style="display:none;" aria-live="polite"></span>
+                                </div>
                             </div>
 
                             <div class="pro-markers-wrap">
