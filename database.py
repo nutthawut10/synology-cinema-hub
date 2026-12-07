@@ -501,6 +501,67 @@ def _init_schema(conn):
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """)
 
+    # Versioned Schema Auto-Migrations
+    run_auto_migrations(cursor)
+
+
+def _mig_001_baseline_indexes(cursor):
+    _ensure_index(cursor, "watch_history", "idx_watch_history_user_last", "user_id, last_watched")
+    _ensure_index(cursor, "favorites", "idx_favorites_user_created", "user_id, created_at")
+    _ensure_index(cursor, "saved_clips", "idx_saved_clips_user_created", "user_id, created_at")
+    _ensure_index(cursor, "scene_markers", "idx_scene_markers_user_movie", "user_id, movie_id")
+    _ensure_index(cursor, "security_audit_logs", "idx_audit_event_created", "event_type, created_at")
+
+
+def _mig_002_remote_nas_defaults(cursor):
+    defaults = [
+        ("nas_mode", "auto"),
+        ("nas_protocol", "https"),
+        ("nas_port", "443"),
+        ("nas_share_path", "/Share File/Bittorrent/Movie/Japan"),
+    ]
+    for k, v in defaults:
+        cursor.execute(
+            "INSERT IGNORE INTO settings (`key`, value, updated_at) VALUES (%s, %s, CURRENT_TIMESTAMP)",
+            (k, v),
+        )
+
+
+def _mig_003_movies_perf_indexes(cursor):
+    _ensure_index(cursor, "movies", "idx_movies_hidden_mtime", "is_hidden, file_mtime")
+    _ensure_index(cursor, "movies", "idx_movies_actress", "actress")
+    _ensure_index(cursor, "movies", "idx_movies_code", "code")
+
+
+_AUTO_MIGRATIONS = [
+    (1, "baseline_multi_user_indexes", _mig_001_baseline_indexes),
+    (2, "remote_nas_default_settings", _mig_002_remote_nas_defaults),
+    (3, "movies_performance_indexes", _mig_003_movies_perf_indexes),
+]
+
+
+def run_auto_migrations(cursor):
+    """Idempotent versioned schema auto-migration runner executed automatically on startup."""
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INT PRIMARY KEY,
+        name VARCHAR(255) NOT NULL,
+        applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """)
+    cursor.execute("SELECT version FROM schema_migrations")
+    applied = {int(r["version"]) for r in cursor.fetchall()}
+
+    for version, name, fn in _AUTO_MIGRATIONS:
+        if version in applied:
+            continue
+        fn(cursor)
+        cursor.execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (%s, %s)",
+            (version, name),
+        )
+        print(f"[AutoMigration] Applied v{version:03d}: {name}")
+
 
 def save_movies_batch(movies_list):
     if not movies_list:
