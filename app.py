@@ -434,7 +434,9 @@ def player_page(movie_id):
         movie["variants"] = get_movie_variants(cursor, movie.get('code'), movie_id)
 
     cfg = nas_manager.get_config()
-    return render_template('player.html', movie=movie, synology_url=nas_manager.get_base_url(cfg))
+    resp = make_response(render_template('player.html', movie=movie, synology_url=nas_manager.get_base_url(cfg)))
+    resp.headers['Cache-Control'] = 'no-cache, must-revalidate'
+    return resp
 
 @app.route('/login')
 def login_page():
@@ -1695,6 +1697,7 @@ def hls_playlist(movie_id):
     resp = Response(content, mimetype='application/vnd.apple.mpegurl')
     resp.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
     resp.headers['Access-Control-Allow-Origin'] = '*'
+    resp.headers['X-Accel-Buffering'] = 'no'
     return resp
 
 @app.route('/hls/<movie_id>/<segment_name>')
@@ -1705,7 +1708,8 @@ def hls_segment(movie_id, segment_name):
 
     resp = send_file(seg_path, mimetype='video/mp2t')
     resp.headers['Access-Control-Allow-Origin'] = '*'
-    resp.headers['Cache-Control'] = 'public, max-age=3600'
+    resp.headers['Cache-Control'] = 'no-store'
+    resp.headers['X-Accel-Buffering'] = 'no'
     return resp
 
 @app.route('/api/preview-frame/<movie_id>')

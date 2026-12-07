@@ -2,6 +2,7 @@ import os
 import re
 import time
 import shutil
+import hashlib
 import threading
 import http.client
 import urllib.request
@@ -15,7 +16,7 @@ from config import NAS_MEDIA_PATH, NAS_MEDIA_PATH_UNC
 _VALID_MODES = {"auto", "local", "synology_api"}
 _VALID_PROTOCOLS = {"http", "https"}
 _MASKED_SECRET = "••••••••"
-_WEBAPI_STREAM_WINDOW = 10 * 1024 * 1024  # 10 MB HTTP 206 window to prevent mid-stream TCP drops
+_WEBAPI_STREAM_WINDOW = 6 * 1024 * 1024   # 6 MB HTTP 206 window for fast mobile turnaround & low timeout risk
 
 
 def _is_masked_or_empty(val):
@@ -439,6 +440,12 @@ class SynologyNASManager:
                 if e.code in (401, 403):
                     self._invalidate_sid()
                 return Response(f"NAS WebAPI stream error: {e}", status=502)
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
+                last_err = e
+                if attempt == 0:
+                    time.sleep(0.3)
+                    continue
+                return Response(f"NAS WebAPI stream error: {e}", status=502)
             except Exception as e:
                 return Response(f"NAS WebAPI stream error: {e}", status=502)
 
@@ -471,18 +478,25 @@ class SynologyNASManager:
 
         resp_headers = {
             "Accept-Ranges": "bytes",
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache" if as_attachment else "private, max-age=3600",
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
             "Access-Control-Allow-Headers": "Range, Content-Range, Accept-Ranges",
-            "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+            "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length, ETag",
             "X-Content-Type-Options": "nosniff",
             "X-Accel-Buffering": "no",
         }
         if upstream.headers.get("Content-Length"):
             resp_headers["Content-Length"] = upstream.headers.get("Content-Length")
-        if upstream.headers.get("Content-Range"):
-            resp_headers["Content-Range"] = upstream.headers.get("Content-Range")
+        content_range_hdr = upstream.headers.get("Content-Range")
+        if content_range_hdr:
+            resp_headers["Content-Range"] = content_range_hdr
+        if not as_attachment:
+            etag_size = file_size
+            if not etag_size and content_range_hdr and "/" in content_range_hdr:
+                etag_size = content_range_hdr.rsplit("/", 1)[-1].strip()
+            etag_key = f"{syno_path}:{etag_size or ''}".encode("utf-8", errors="ignore")
+            resp_headers["ETag"] = f'"{hashlib.md5(etag_key).hexdigest()}"'
         if as_attachment:
             fname = download_name or os.path.basename(syno_path)
             resp_headers["Content-Disposition"] = f'attachment; filename="{urllib.parse.quote(fname)}"'

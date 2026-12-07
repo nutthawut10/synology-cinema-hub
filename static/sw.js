@@ -1,5 +1,5 @@
 // JAV Studio PWA Service Worker
-const CACHE_NAME = 'jav-hub-v7';
+const CACHE_NAME = 'jav-hub-v8';
 const STATIC_ASSETS = [
   '/static/js/vendor/hls.min.js',
   '/static/icons/icon-192.svg',
@@ -19,6 +19,10 @@ const BYPASS_PREFIXES = [
   '/download/',
   '/poster/',
   '/subtitle/'
+];
+
+const NEVER_CACHE_PATHS = [
+  '/static/js/player.js'
 ];
 
 self.addEventListener('install', (event) => {
@@ -63,8 +67,11 @@ self.addEventListener('fetch', (event) => {
   // Ignore cross-origin requests (e.g., Google Fonts) and non-HTTP(S) schemes
   if (url.origin !== self.location.origin) return;
 
-  // Bypass service worker caching for streaming, auth, dynamic pages, and API requests
-  if (BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) {
+  // Bypass service worker caching for streaming, auth, dynamic pages, player.js, and API requests
+  if (
+    BYPASS_PREFIXES.some((prefix) => url.pathname.startsWith(prefix)) ||
+    NEVER_CACHE_PATHS.includes(url.pathname)
+  ) {
     return;
   }
 

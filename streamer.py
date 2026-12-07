@@ -7,6 +7,7 @@ import mimetypes
 import subprocess
 import threading
 import time
+import uuid
 import shutil
 import tempfile
 from flask import Response, request, send_file
@@ -109,7 +110,7 @@ def _apply_stream_headers(resp, cache_control=None):
     resp.headers['Access-Control-Allow-Origin'] = '*'
     resp.headers['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS'
     resp.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
-    resp.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
+    resp.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length, ETag'
     resp.headers['X-Content-Type-Options'] = 'nosniff'
     resp.headers['X-Accel-Buffering'] = 'no'
     if cache_control:
@@ -125,7 +126,9 @@ def stream_video_range(file_path):
     if not file_path or not os.path.exists(file_path):
         return Response("File not found", status=404)
         
-    file_size = os.path.getsize(file_path)
+    st = os.stat(file_path)
+    file_size = st.st_size
+    etag = f'"{int(st.st_mtime)}-{file_size}"'
     mime_type = get_mime_type(file_path)
     
     range_header = request.headers.get('Range', None)
@@ -183,6 +186,7 @@ def stream_video_range(file_path):
         resp = Response(data, status=206, mimetype=mime_type)
         resp.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
         resp.headers['Content-Length'] = str(len(data))
+        resp.headers['ETag'] = etag
         return _apply_stream_headers(resp, cache_control='public, max-age=3600')
 
     state = {"fh": None}
@@ -218,20 +222,90 @@ def stream_video_range(file_path):
     response.call_on_close(_close_fh)
     response.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
     response.headers['Content-Length'] = str(content_length)
+    response.headers['ETag'] = etag
     return _apply_stream_headers(response, cache_control='public, max-age=3600')
 
 class HLSStreamManager:
     """
-    Manages real-time on-the-fly HLS (HTTP Live Streaming) generation for MKV/TS/WMV files.
+    Manages real-time on-the-fly HLS (HTTP Live Streaming) generation for MKV/TS/WMV/MP4 files.
     Supports both local NAS paths and remote Synology WebAPI URLs, instant time-offset seeking (-ss),
-    atomic segment writing (temp_file), and automatic video transcoding for legacy WMV codecs.
+    unique per-session segment generation tokens (preventing browser HTTP cache poisoning),
+    atomic segment writing (temp_file), background zombie reaping, and disk usage capping.
     """
-    MAX_SESSIONS = 6
+    MAX_SESSIONS = 3
+    IDLE_ACTIVE_TTL = 600               # 10 min idle before terminating active ffmpeg session
+    IDLE_EXITED_TTL = 180               # 3 min idle before deleting finished HLS segment dir
+    ORPHAN_DIR_TTL = 900                # 15 min before deleting untracked/stale dirs in /tmp
+    MAX_HLS_DISK_BYTES = 4 * 1024 * 1024 * 1024  # 4 GB cap across HLS cache dirs
 
     def __init__(self):
-        self.sessions = {} # movie_id: { "proc": proc, "last_active": time, "dir": str, "start_sec": int }
+        self.sessions = {}  # movie_id: { "proc", "last_active", "dir", "start_sec", "gen", "log_path" }
         self.lock = threading.Lock()
+        self._stop_event = threading.Event()
         atexit.register(self.stop_all)
+        self._reaper_thread = threading.Thread(target=self._reaper_loop, daemon=True, name="hls-reaper")
+        self._reaper_thread.start()
+
+    @staticmethod
+    def _dir_size_and_mtime(path):
+        total = 0
+        newest = 0.0
+        try:
+            st = os.stat(path)
+            newest = st.st_mtime
+            with os.scandir(path) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat()
+                        if est.st_mtime > newest:
+                            newest = est.st_mtime
+                        if entry.is_file(follow_symlinks=False):
+                            total += est.st_size
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        return total, newest
+
+    @staticmethod
+    def _read_ffmpeg_error_tail(log_path, max_bytes=600):
+        if not log_path or not os.path.exists(log_path):
+            return ""
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - max_bytes))
+                return f.read().decode("utf-8", errors="ignore").strip()
+        except Exception:
+            return ""
+
+    def _reaper_loop(self):
+        while not self._stop_event.wait(30.0):
+            try:
+                with self.lock:
+                    self._cleanup_stale()
+                self._cleanup_orphan_dirs()
+            except Exception:
+                pass
+
+    def _cleanup_orphan_dirs(self):
+        now = time.time()
+        with self.lock:
+            tracked = set(self.sessions.keys())
+        try:
+            with os.scandir(HLS_CACHE_DIR) as it:
+                for entry in it:
+                    if not entry.is_dir() or entry.name == "previews" or entry.name in tracked:
+                        continue
+                    _, newest = self._dir_size_and_mtime(entry.path)
+                    if newest > 0 and (now - newest) > self.ORPHAN_DIR_TTL:
+                        try:
+                            shutil.rmtree(entry.path)
+                        except Exception:
+                            pass
+        except OSError:
+            pass
 
     def get_or_start_hls(self, movie_id, file_path, start_sec=0):
         safe_id = sanitize_id(movie_id)
@@ -246,7 +320,8 @@ class HLSStreamManager:
             start_sec = 0
         movie_hls_dir = os.path.join(HLS_CACHE_DIR, safe_id)
         m3u8_path = os.path.join(movie_hls_dir, "master.m3u8")
-        first_seg = os.path.join(movie_hls_dir, "seg-0.ts")
+        first_seg = None
+        log_path = os.path.join(movie_hls_dir, "ffmpeg.log")
         proc = None
 
         with self.lock:
@@ -255,9 +330,13 @@ class HLSStreamManager:
             if session:
                 proc_alive = session["proc"].poll() is None
                 same_start = abs(session.get("start_sec", 0) - start_sec) <= 2
-                if same_start and (os.path.exists(first_seg) or proc_alive):
+                sess_gen = session.get("gen", "")
+                sess_first_seg = os.path.join(movie_hls_dir, f"seg-{sess_gen}-0.ts") if sess_gen else os.path.join(movie_hls_dir, "seg-0.ts")
+                if same_start and (os.path.exists(sess_first_seg) or proc_alive):
                     session["last_active"] = now
                     proc = session["proc"]
+                    first_seg = sess_first_seg
+                    log_path = session.get("log_path", log_path)
                 else:
                     _terminate_proc(session["proc"])
                     self.sessions.pop(safe_id, None)
@@ -271,10 +350,14 @@ class HLSStreamManager:
                         pass
                 os.makedirs(movie_hls_dir, exist_ok=True)
 
+                gen = uuid.uuid4().hex[:8]
+                first_seg = os.path.join(movie_hls_dir, f"seg-{gen}-0.ts")
+                log_path = os.path.join(movie_hls_dir, "ffmpeg.log")
+
                 ext = os.path.splitext(file_path)[1].lower()
                 is_wmv = (ext == '.wmv')
 
-                cmd = ['ffmpeg', '-y']
+                cmd = ['ffmpeg', '-y', '-loglevel', 'warning', '-nostats']
                 if is_remote:
                     cmd.extend(['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'])
                 if start_sec > 0:
@@ -296,6 +379,7 @@ class HLSStreamManager:
                     cmd.extend(['-c:v', 'copy'])
 
                 cmd.extend([
+                    '-threads', '2',
                     '-c:a', 'aac',
                     '-b:a', '192k',
                     '-ac', '2',
@@ -303,30 +387,44 @@ class HLSStreamManager:
                     '-hls_list_size', '0',
                     '-hls_playlist_type', 'event',
                     '-hls_flags', 'temp_file+independent_segments',
-                    '-hls_segment_filename', os.path.join(movie_hls_dir, 'seg-%d.ts'),
+                    '-hls_segment_filename', os.path.join(movie_hls_dir, f'seg-{gen}-%d.ts'),
                     '-f', 'hls',
                     m3u8_path
                 ])
 
+                stderr_fh = None
                 try:
-                    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    stderr_fh = open(log_path, 'wb')
+                    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_fh)
                 except Exception as e:
                     logger.warning(f"Failed to start HLS ffmpeg for {safe_id}: {e}")
                     return None, None
+                finally:
+                    if stderr_fh is not None:
+                        try:
+                            stderr_fh.close()
+                        except Exception:
+                            pass
                 self.sessions[safe_id] = {
                     "proc": proc,
                     "last_active": now,
                     "dir": movie_hls_dir,
-                    "start_sec": start_sec
+                    "start_sec": start_sec,
+                    "gen": gen,
+                    "log_path": log_path
                 }
 
         # Poll for playlist/first segment OUTSIDE self.lock so other requests don't block
         poll_timeout = 15.0 if is_remote else 9.0
         t0 = time.time()
         while time.time() - t0 < poll_timeout:
-            if os.path.exists(m3u8_path) and os.path.exists(first_seg):
+            if os.path.exists(m3u8_path) and first_seg and os.path.exists(first_seg):
                 break
-            if proc.poll() is not None:
+            rc = proc.poll()
+            if rc is not None:
+                if rc != 0:
+                    err_tail = self._read_ffmpeg_error_tail(log_path)
+                    logger.warning(f"HLS ffmpeg exited early (rc={rc}) for {safe_id}: {err_tail}")
                 break
             time.sleep(0.08)
 
@@ -354,8 +452,11 @@ class HLSStreamManager:
     def touch(self, movie_id):
         safe_id = sanitize_id(movie_id)
         with self.lock:
-            if safe_id in self.sessions:
-                self.sessions[safe_id]["last_active"] = time.time()
+            s = self.sessions.get(safe_id)
+            if s:
+                s["last_active"] = time.time()
+                # Non-blocking poll reaps finished ffmpeg child immediately (prevents <defunct> zombies)
+                s["proc"].poll()
 
     def stop_session(self, movie_id):
         safe_id = sanitize_id(movie_id)
@@ -369,6 +470,7 @@ class HLSStreamManager:
                     pass
 
     def stop_all(self):
+        self._stop_event.set()
         with self.lock:
             for s in list(self.sessions.values()):
                 _terminate_proc(s["proc"])
@@ -380,7 +482,7 @@ class HLSStreamManager:
         for mid, s in self.sessions.items():
             exited = s["proc"].poll() is not None
             idle_sec = now - s["last_active"]
-            if idle_sec > 1800 or (exited and idle_sec > 300):
+            if idle_sec > self.IDLE_ACTIVE_TTL or (exited and idle_sec > self.IDLE_EXITED_TTL):
                 _terminate_proc(s["proc"])
                 try:
                     shutil.rmtree(s["dir"])
@@ -401,6 +503,27 @@ class HLSStreamManager:
                     pass
                 self.sessions.pop(mid, None)
 
+        # Enforce total /tmp HLS disk budget by evicting oldest sessions when multiple exist
+        if len(self.sessions) > 1:
+            sizes = {}
+            total_bytes = 0
+            for mid, s in self.sessions.items():
+                sz, _ = self._dir_size_and_mtime(s["dir"])
+                sizes[mid] = sz
+                total_bytes += sz
+            if total_bytes > self.MAX_HLS_DISK_BYTES:
+                oldest = sorted(self.sessions.items(), key=lambda kv: kv[1]["last_active"])
+                for mid, s in oldest[:-1]:
+                    if total_bytes <= self.MAX_HLS_DISK_BYTES:
+                        break
+                    _terminate_proc(s["proc"])
+                    try:
+                        shutil.rmtree(s["dir"])
+                    except Exception:
+                        pass
+                    self.sessions.pop(mid, None)
+                    total_bytes -= sizes.get(mid, 0)
+
 hls_manager = HLSStreamManager()
 
 def stream_remux_mp4(file_path, start_time="00:00:00"):
@@ -416,7 +539,7 @@ def stream_remux_mp4(file_path, start_time="00:00:00"):
         start_str = "00:00:00"
     ext = os.path.splitext(file_path)[1].lower()
     vcodec = ['libx264', '-preset', 'ultrafast', '-crf', '23'] if ext == '.wmv' else ['copy']
-    cmd = ['ffmpeg']
+    cmd = ['ffmpeg', '-loglevel', 'warning', '-nostats']
     if is_remote:
         cmd.extend(['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'])
     cmd.extend([
@@ -424,6 +547,7 @@ def stream_remux_mp4(file_path, start_time="00:00:00"):
         '-i', ffmpeg_input,
         '-map', '0:v:0',
         '-map', '0:a:0?',
+        '-threads', '2',
         '-c:v', *vcodec,
         '-c:a', 'aac',
         '-b:a', '192k',
