@@ -644,7 +644,7 @@ def extract_embedded_subtitle_vtt(movie_id, file_path):
         except Exception:
             return "WEBVTT\n\n"
 
-    temp_vtt = f"{cached_vtt}.{threading.get_ident()}.tmp"
+    temp_vtt = f"{cached_vtt}.{threading.get_ident()}.tmp.vtt"
     try:
         # First probe for specific subtitle stream (prefer 'tha' language if labeled)
         map_target = '0:s:0'
@@ -665,11 +665,13 @@ def extract_embedded_subtitle_vtt(movie_id, file_path):
         cmd = [
             'ffmpeg', '-y',
             '-i', ffmpeg_input,
+            '-vn', '-an', '-dn',
             '-map', map_target,
             '-c:s', 'webvtt',
+            '-f', 'webvtt',
             temp_vtt
         ]
-        subprocess.run(cmd, capture_output=True, timeout=60)
+        subprocess.run(cmd, capture_output=True, timeout=120 if is_remote_url else 60)
         if os.path.exists(temp_vtt) and os.path.getsize(temp_vtt) > 50:
             if os.path.exists(cached_vtt):
                 try: os.remove(cached_vtt)
