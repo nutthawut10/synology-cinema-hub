@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import atexit
 import logging
 import mimetypes
 import subprocess
@@ -12,6 +13,43 @@ from flask import Response, request, send_file
 from config import THUMBNAILS_DIR, CACHE_DIR
 
 logger = logging.getLogger(__name__)
+
+STREAM_CHUNK_WINDOW = 10 * 1024 * 1024  # 10 MB window per HTTP 206 range response
+STREAM_READ_BUF = 256 * 1024            # 256 KB read chunks for smooth low-latency streaming
+
+
+def _terminate_proc(proc):
+    """Terminate and reap an ffmpeg subprocess cleanly without leaving zombies."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            proc.kill()
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def _resolve_ffmpeg_input(file_path):
+    """Resolve a movie file_path to either a local path or a Synology WebAPI download URL."""
+    if not file_path:
+        return None, False
+    if os.path.exists(file_path):
+        return file_path, False
+    try:
+        from nas_connector import nas_manager
+        remote_url = nas_manager.get_webapi_download_url(file_path)
+        if remote_url:
+            return remote_url, True
+    except Exception:
+        pass
+    return None, False
 
 def sanitize_id(val):
     """Sanitize ID/filename token to prevent path traversal."""
@@ -73,6 +111,7 @@ def _apply_stream_headers(resp, cache_control=None):
     resp.headers['Access-Control-Allow-Headers'] = 'Range, Content-Range, Accept-Ranges'
     resp.headers['Access-Control-Expose-Headers'] = 'Content-Range, Accept-Ranges, Content-Length'
     resp.headers['X-Content-Type-Options'] = 'nosniff'
+    resp.headers['X-Accel-Buffering'] = 'no'
     if cache_control:
         resp.headers['Cache-Control'] = cache_control
     return resp
@@ -80,7 +119,8 @@ def _apply_stream_headers(resp, cache_control=None):
 def stream_video_range(file_path):
     """
     HTTP 206 Partial Content video streaming for smooth seeking.
-    Ensures strict CORS and Byte-Range conformance for mobile and desktop browsers.
+    Caps open-ended and oversized ranges to STREAM_CHUNK_WINDOW (10 MB) so mobile and
+    desktop browsers continuously fetch fresh chunks instead of stalling on long TCP streams.
     """
     if not file_path or not os.path.exists(file_path):
         return Response("File not found", status=404)
@@ -89,15 +129,38 @@ def stream_video_range(file_path):
     mime_type = get_mime_type(file_path)
     
     range_header = request.headers.get('Range', None)
-    match = re.search(r'bytes=(\d+)-(\d*)', range_header) if range_header else None
-    if not match:
+    if file_size <= 0:
+        if range_header:
+            return Response("Requested range not satisfiable", status=416, headers={
+                'Content-Range': 'bytes */0',
+                'Access-Control-Allow-Origin': '*'
+            })
+        return _apply_stream_headers(Response(b'', status=200, mimetype=mime_type))
+
+    if not range_header:
         response = send_file(file_path, mimetype=mime_type, conditional=True)
         return _apply_stream_headers(response)
-        
-    start = int(match.group(1))
-    end = int(match.group(2)) if match.group(2) else file_size - 1
-    if end < start:
-        end = file_size - 1
+
+    match = re.search(r'bytes=(\d+)-(\d*)', range_header)
+    if match:
+        start = int(match.group(1))
+        end = int(match.group(2)) if match.group(2) else file_size - 1
+        if end < start:
+            end = file_size - 1
+    else:
+        match_suf = re.search(r'bytes=-(\d+)', range_header)
+        if match_suf:
+            suf_len = int(match_suf.group(1))
+            if suf_len <= 0:
+                return Response("Requested range not satisfiable", status=416, headers={
+                    'Content-Range': f'bytes */{file_size}',
+                    'Access-Control-Allow-Origin': '*'
+                })
+            start = max(0, file_size - suf_len)
+            end = file_size - 1
+        else:
+            response = send_file(file_path, mimetype=mime_type, conditional=True)
+            return _apply_stream_headers(response)
 
     if start >= file_size or start < 0:
         return Response("Requested range not satisfiable", status=416, headers={
@@ -105,9 +168,8 @@ def stream_video_range(file_path):
             'Access-Control-Allow-Origin': '*'
         })
         
-    chunk_size = 8 * 1024 * 1024
-    if end - start + 1 > chunk_size:
-        end = start + chunk_size - 1
+    if end - start + 1 > STREAM_CHUNK_WINDOW:
+        end = start + STREAM_CHUNK_WINDOW - 1
     if end >= file_size:
         end = file_size - 1
         
@@ -123,20 +185,37 @@ def stream_video_range(file_path):
         resp.headers['Content-Length'] = str(len(data))
         return _apply_stream_headers(resp, cache_control='public, max-age=3600')
 
+    state = {"fh": None}
+
+    def _close_fh():
+        fh = state.get("fh")
+        if fh is not None:
+            state["fh"] = None
+            try:
+                fh.close()
+            except Exception:
+                pass
+
     def generate():
-        with open(file_path, 'rb') as f:
+        try:
+            f = open(file_path, 'rb')
+            state["fh"] = f
             f.seek(start)
             bytes_left = content_length
-            buf_size = 1024 * 1024  # 1MB buffer chunk for ultra-fast NAS throughput
             while bytes_left > 0:
-                read_amount = min(buf_size, bytes_left)
+                read_amount = min(STREAM_READ_BUF, bytes_left)
                 data = f.read(read_amount)
                 if not data:
                     break
                 bytes_left -= len(data)
                 yield data
+        except (GeneratorExit, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+        finally:
+            _close_fh()
                 
-    response = Response(generate(), status=206, mimetype=mime_type)
+    response = Response(generate(), status=206, mimetype=mime_type, direct_passthrough=True)
+    response.call_on_close(_close_fh)
     response.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
     response.headers['Content-Length'] = str(content_length)
     return _apply_stream_headers(response, cache_control='public, max-age=3600')
@@ -144,16 +223,22 @@ def stream_video_range(file_path):
 class HLSStreamManager:
     """
     Manages real-time on-the-fly HLS (HTTP Live Streaming) generation for MKV/TS/WMV files.
-    Supports instant time-offset seeking (-ss), atomic segment writing (temp_file),
-    and automatic video transcoding for legacy WMV codecs.
+    Supports both local NAS paths and remote Synology WebAPI URLs, instant time-offset seeking (-ss),
+    atomic segment writing (temp_file), and automatic video transcoding for legacy WMV codecs.
     """
+    MAX_SESSIONS = 6
+
     def __init__(self):
         self.sessions = {} # movie_id: { "proc": proc, "last_active": time, "dir": str, "start_sec": int }
         self.lock = threading.Lock()
+        atexit.register(self.stop_all)
 
     def get_or_start_hls(self, movie_id, file_path, start_sec=0):
         safe_id = sanitize_id(movie_id)
-        if not safe_id or not file_path or not os.path.exists(file_path):
+        if not safe_id or not file_path:
+            return None, None
+        ffmpeg_input, is_remote = _resolve_ffmpeg_input(file_path)
+        if not ffmpeg_input:
             return None, None
         try:
             start_sec = max(0, int(float(start_sec or 0)))
@@ -174,11 +259,7 @@ class HLSStreamManager:
                     session["last_active"] = now
                     proc = session["proc"]
                 else:
-                    try:
-                        session["proc"].kill()
-                        session["proc"].wait(timeout=2)
-                    except Exception:
-                        pass
+                    _terminate_proc(session["proc"])
                     self.sessions.pop(safe_id, None)
 
             if proc is None:
@@ -194,10 +275,12 @@ class HLSStreamManager:
                 is_wmv = (ext == '.wmv')
 
                 cmd = ['ffmpeg', '-y']
+                if is_remote:
+                    cmd.extend(['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'])
                 if start_sec > 0:
                     cmd.extend(['-ss', str(start_sec)])
                 cmd.extend([
-                    '-i', file_path,
+                    '-i', ffmpeg_input,
                     '-map', '0:v:0',
                     '-map', '0:a:0?'
                 ])
@@ -237,8 +320,9 @@ class HLSStreamManager:
                 }
 
         # Poll for playlist/first segment OUTSIDE self.lock so other requests don't block
+        poll_timeout = 15.0 if is_remote else 9.0
         t0 = time.time()
-        while time.time() - t0 < 9.0:
+        while time.time() - t0 < poll_timeout:
             if os.path.exists(m3u8_path) and os.path.exists(first_seg):
                 break
             if proc.poll() is not None:
@@ -277,26 +361,26 @@ class HLSStreamManager:
         with self.lock:
             s = self.sessions.pop(safe_id, None)
             if s:
-                try:
-                    s["proc"].kill()
-                    s["proc"].wait(timeout=2)
-                except Exception:
-                    pass
+                _terminate_proc(s["proc"])
                 try:
                     shutil.rmtree(s["dir"])
                 except Exception:
                     pass
 
+    def stop_all(self):
+        with self.lock:
+            for s in list(self.sessions.values()):
+                _terminate_proc(s["proc"])
+            self.sessions.clear()
+
     def _cleanup_stale(self):
         now = time.time()
         to_del = []
         for mid, s in self.sessions.items():
-            if now - s["last_active"] > 1800: # 30 mins idle
-                try:
-                    s["proc"].kill()
-                    s["proc"].wait(timeout=2)
-                except Exception:
-                    pass
+            exited = s["proc"].poll() is not None
+            idle_sec = now - s["last_active"]
+            if idle_sec > 1800 or (exited and idle_sec > 300):
+                _terminate_proc(s["proc"])
                 try:
                     shutil.rmtree(s["dir"])
                 except Exception:
@@ -305,23 +389,38 @@ class HLSStreamManager:
         for mid in to_del:
             del self.sessions[mid]
 
+        # Evict oldest sessions if exceeding MAX_SESSIONS to prevent runaway ffmpeg processes
+        if len(self.sessions) >= self.MAX_SESSIONS:
+            oldest = sorted(self.sessions.items(), key=lambda kv: kv[1]["last_active"])
+            for mid, s in oldest[: len(self.sessions) - self.MAX_SESSIONS + 1]:
+                _terminate_proc(s["proc"])
+                try:
+                    shutil.rmtree(s["dir"])
+                except Exception:
+                    pass
+                self.sessions.pop(mid, None)
+
 hls_manager = HLSStreamManager()
 
 def stream_remux_mp4(file_path, start_time="00:00:00"):
     """
     On-the-fly fast remuxing into fragmented MP4 for Safari / iOS / MKV audio fix.
+    Supports both local NAS paths and remote Synology WebAPI URLs.
     """
-    if not file_path or not os.path.exists(file_path):
+    ffmpeg_input, is_remote = _resolve_ffmpeg_input(file_path)
+    if not ffmpeg_input:
         return Response("File not found", status=404)
     start_str = str(start_time or "00:00:00").strip()
     if not re.match(r'^(\d{1,2}:\d{2}:\d{2}(\.\d+)?|\d+(\.\d+)?)$', start_str):
         start_str = "00:00:00"
     ext = os.path.splitext(file_path)[1].lower()
     vcodec = ['libx264', '-preset', 'ultrafast', '-crf', '23'] if ext == '.wmv' else ['copy']
-    cmd = [
-        'ffmpeg',
+    cmd = ['ffmpeg']
+    if is_remote:
+        cmd.extend(['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'])
+    cmd.extend([
         '-ss', start_str,
-        '-i', file_path,
+        '-i', ffmpeg_input,
         '-map', '0:v:0',
         '-map', '0:a:0?',
         '-c:v', *vcodec,
@@ -331,12 +430,24 @@ def stream_remux_mp4(file_path, start_time="00:00:00"):
         '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
         '-f', 'mp4',
         'pipe:1'
-    ]
+    ])
     try:
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except Exception as e:
         logger.warning(f"Failed to start remux ffmpeg: {e}")
         return Response("Transcoder unavailable", status=503)
+
+    cleaned = {"done": False}
+
+    def _cleanup():
+        if not cleaned["done"]:
+            cleaned["done"] = True
+            try:
+                if process.stdout:
+                    process.stdout.close()
+            except Exception:
+                pass
+            _terminate_proc(process)
     
     def generate():
         try:
@@ -345,19 +456,14 @@ def stream_remux_mp4(file_path, start_time="00:00:00"):
                 if not chunk:
                     break
                 yield chunk
+        except (GeneratorExit, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
         finally:
-            try:
-                if process.stdout:
-                    process.stdout.close()
-            except Exception:
-                pass
-            try:
-                process.kill()
-                process.wait(timeout=2)
-            except Exception:
-                pass
+            _cleanup()
             
-    return Response(generate(), mimetype='video/mp4')
+    resp = Response(generate(), mimetype='video/mp4', direct_passthrough=True)
+    resp.call_on_close(_cleanup)
+    return _apply_stream_headers(resp, cache_control='no-cache')
 
 def extract_preview_frame(movie_id, file_path, timestamp_sec):
     """

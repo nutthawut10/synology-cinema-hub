@@ -1,7 +1,9 @@
 import os
+import re
 import time
 import shutil
 import threading
+import http.client
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -13,6 +15,7 @@ from config import NAS_MEDIA_PATH, NAS_MEDIA_PATH_UNC
 _VALID_MODES = {"auto", "local", "synology_api"}
 _VALID_PROTOCOLS = {"http", "https"}
 _MASKED_SECRET = "••••••••"
+_WEBAPI_STREAM_WINDOW = 10 * 1024 * 1024  # 10 MB HTTP 206 window to prevent mid-stream TCP drops
 
 
 def _is_masked_or_empty(val):
@@ -328,7 +331,54 @@ class SynologyNASManager:
                 return f"{share_root}/{rel}" if rel else share_root
         return None
 
-    def stream_file_webapi(self, file_path, range_header=None, as_attachment=False, download_name=None):
+    def _invalidate_sid(self):
+        with self._lock:
+            self._sid = None
+            self._last_login = 0
+
+    @staticmethod
+    def _build_capped_range(range_header, file_size=None, window=_WEBAPI_STREAM_WINDOW):
+        """
+        Parse client Range header and cap open-ended or oversized ranges to `window` bytes.
+        Returns (effective_range_str, error_416_total_or_None).
+        """
+        try:
+            total = int(file_size) if file_size is not None and int(file_size) > 0 else None
+        except (ValueError, TypeError):
+            total = None
+
+        if not range_header:
+            end = min(total - 1, window - 1) if total else (window - 1)
+            return f"bytes=0-{end}", None
+
+        m = re.search(r'bytes=(\d+)-(\d*)', range_header)
+        if m:
+            start = int(m.group(1))
+            if total is not None and start >= total:
+                return None, total
+            req_end = int(m.group(2)) if m.group(2) else None
+            if req_end is not None and req_end < start:
+                req_end = None
+            max_end = start + window - 1
+            end = min(req_end, max_end) if req_end is not None else max_end
+            if total is not None and end >= total:
+                end = total - 1
+            return f"bytes={start}-{end}", None
+
+        # Suffix range: bytes=-N
+        m_suf = re.search(r'bytes=-(\d+)', range_header)
+        if m_suf and total is not None:
+            suf_len = int(m_suf.group(1))
+            if suf_len <= 0:
+                return None, total
+            start = max(0, total - suf_len)
+            end = min(total - 1, start + window - 1)
+            return f"bytes={start}-{end}", None
+
+        end = min(total - 1, window - 1) if total else (window - 1)
+        return f"bytes=0-{end}", None
+
+    def stream_file_webapi(self, file_path, range_header=None, as_attachment=False, download_name=None, file_size=None):
         """Proxy-stream a media file directly from Synology NAS via SYNO.FileStation.Download (HTTP 206 supported)."""
         import mimetypes
         from flask import Response
@@ -336,35 +386,83 @@ class SynologyNASManager:
         syno_path = self.local_to_syno_path(file_path, cfg)
         if not syno_path:
             return Response("Cannot map NAS path", status=404)
-        sid = self.get_valid_sid(cfg)
-        if not sid:
-            return Response("Synology NAS WebAPI authentication required (check NAS credentials/2FA in Admin)", status=502)
+
+        effective_range = range_header
+        if not as_attachment:
+            effective_range, err_total = self._build_capped_range(range_header, file_size=file_size)
+            if err_total is not None:
+                return Response(
+                    "Requested range not satisfiable",
+                    status=416,
+                    headers={
+                        "Content-Range": f"bytes */{err_total}",
+                        "Access-Control-Allow-Origin": "*",
+                    },
+                )
 
         base_url = self.get_base_url(cfg)
-        qs = urllib.parse.urlencode({
-            "api": "SYNO.FileStation.Download",
-            "version": "2",
-            "method": "download",
-            "path": json.dumps([syno_path]),
-            "mode": "download" if as_attachment else "open",
-            "_sid": sid
-        })
-        url = f"{base_url}/webapi/entry.cgi?{qs}"
-        headers = {"User-Agent": "SynologyCinemaHub/2.0"}
-        if range_header:
-            headers["Range"] = range_header
+        upstream = None
+        last_err = None
 
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            upstream = urllib.request.urlopen(req, timeout=30, context=_make_ssl_context())
-        except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
-                with self._lock:
-                    self._sid = None
-                    self._last_login = 0
-            return Response(f"NAS WebAPI stream error: {e}", status=502)
-        except Exception as e:
-            return Response(f"NAS WebAPI stream error: {e}", status=502)
+        for attempt in range(2):
+            sid = self.get_valid_sid(cfg)
+            if not sid:
+                return Response("Synology NAS WebAPI authentication required (check NAS credentials/2FA in Admin)", status=502)
+
+            qs = urllib.parse.urlencode({
+                "api": "SYNO.FileStation.Download",
+                "version": "2",
+                "method": "download",
+                "path": json.dumps([syno_path]),
+                "mode": "download" if as_attachment else "open",
+                "_sid": sid
+            })
+            url = f"{base_url}/webapi/entry.cgi?{qs}"
+            headers = {"User-Agent": "SynologyCinemaHub/2.0"}
+            if effective_range:
+                headers["Range"] = effective_range
+
+            req = urllib.request.Request(url, headers=headers)
+            try:
+                candidate = urllib.request.urlopen(req, timeout=30, context=_make_ssl_context())
+            except urllib.error.HTTPError as e:
+                last_err = e
+                if e.code in (401, 403) and attempt == 0:
+                    self._invalidate_sid()
+                    continue
+                if e.code == 416:
+                    cr = e.headers.get("Content-Range") if e.headers else None
+                    hdrs = {"Access-Control-Allow-Origin": "*"}
+                    if cr:
+                        hdrs["Content-Range"] = cr
+                    return Response("Requested range not satisfiable", status=416, headers=hdrs)
+                if e.code in (401, 403):
+                    self._invalidate_sid()
+                return Response(f"NAS WebAPI stream error: {e}", status=502)
+            except Exception as e:
+                return Response(f"NAS WebAPI stream error: {e}", status=502)
+
+            upstream_ct = (candidate.headers.get("Content-Type") or "").lower()
+            if "application/json" in upstream_ct:
+                # Synology returns HTTP 200 + application/json when _sid expires or file errors
+                try:
+                    candidate.read(4096)
+                except Exception:
+                    pass
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+                if attempt == 0:
+                    self._invalidate_sid()
+                    continue
+                return Response("NAS WebAPI returned JSON error instead of media stream", status=502)
+
+            upstream = candidate
+            break
+
+        if upstream is None:
+            return Response(f"NAS WebAPI stream error: {last_err}", status=502)
 
         status_code = upstream.status
         mime, _ = mimetypes.guess_type(syno_path)
@@ -374,6 +472,12 @@ class SynologyNASManager:
         resp_headers = {
             "Accept-Ranges": "bytes",
             "Cache-Control": "no-cache",
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+            "Access-Control-Allow-Headers": "Range, Content-Range, Accept-Ranges",
+            "Access-Control-Expose-Headers": "Content-Range, Accept-Ranges, Content-Length",
+            "X-Content-Type-Options": "nosniff",
+            "X-Accel-Buffering": "no",
         }
         if upstream.headers.get("Content-Length"):
             resp_headers["Content-Length"] = upstream.headers.get("Content-Length")
@@ -383,6 +487,16 @@ class SynologyNASManager:
             fname = download_name or os.path.basename(syno_path)
             resp_headers["Content-Disposition"] = f'attachment; filename="{urllib.parse.quote(fname)}"'
 
+        closed = {"done": False}
+
+        def _close_upstream():
+            if not closed["done"]:
+                closed["done"] = True
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+
         def generate():
             try:
                 while True:
@@ -390,13 +504,14 @@ class SynologyNASManager:
                     if not chunk:
                         break
                     yield chunk
+            except (GeneratorExit, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, http.client.IncompleteRead, OSError):
+                return
             finally:
-                try:
-                    upstream.close()
-                except Exception:
-                    pass
+                _close_upstream()
 
-        return Response(generate(), status=status_code, mimetype=mime, headers=resp_headers, direct_passthrough=True)
+        resp = Response(generate(), status=status_code, mimetype=mime, headers=resp_headers, direct_passthrough=True)
+        resp.call_on_close(_close_upstream)
+        return resp
 
     def get_webapi_download_url(self, file_path, cfg=None):
         """Build an authenticated SYNO.FileStation.Download URL (for ffmpeg/ffprobe on remote VPS)."""

@@ -1,5 +1,5 @@
 // JAV Studio PWA Service Worker
-const CACHE_NAME = 'jav-hub-v5';
+const CACHE_NAME = 'jav-hub-v6';
 const STATIC_ASSETS = [
   '/static/js/vendor/hls.min.js',
   '/static/icons/icon-192.svg',

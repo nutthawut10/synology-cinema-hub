@@ -19,9 +19,31 @@ let loopA = null;
 let loopB = null;
 let lastLoopSeekMs = 0;
 
-// Web Audio Boost state
+// Web Audio Boost state (lazy-attached ONLY when gain > 1.0x)
 let audioCtx = null;
 let gainNode = null;
+
+// Playback intent, Stall Watchdog & Fold 7 Interrupt Recovery state
+let userIntendedPlay = false;
+let explicitUserPause = false;
+let lastViewportChangeMs = 0;
+let viewportResumeTimer = null;
+let watchdogInterval = null;
+let recoveryReconnectTimer = null;
+let stallWaitingSinceMs = 0;
+let lastProgressTime = -1;
+let lastProgressWallMs = 0;
+let recoveryAttempts = 0;
+let lastRecoveryMs = 0;
+let lastMediaSessionPosUpdateMs = 0;
+const MAX_RECOVERY_ATTEMPTS = 5;
+
+// Screen Wake Lock sentinel
+let wakeLockSentinel = null;
+
+// Shared touch-gesture coordination (prevents swipe/scrub from accidentally triggering taps)
+let isVerticalSwiping = false;
+let lastSwipeEndMs = 0;
 
 // Video fit states
 const fitModes = ['contain', 'cover', 'fill'];
@@ -126,6 +148,7 @@ document.addEventListener('DOMContentLoaded', () => {
     initMediaSession();
     initVideoStream();
     setupPlayerEvents();
+    initPlaybackWatchdog();
     setupKeyboardShortcuts();
     loadMovieDetailsAndRelated();
     initVideoBufferMonitor();
@@ -191,10 +214,12 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
     currentActiveMode = modeToUse;
     syncStreamModeButtons(modeToUse);
 
-    if (modeToUse !== 'direct' && activePreloadAbort) {
-        try { activePreloadAbort.abort(); } catch (e) {}
-        activePreloadAbort = null;
-        isPreloading = false;
+    if (modeToUse !== 'direct') {
+        abortActivePreloader(0);
+    }
+    if (recoveryReconnectTimer) {
+        clearTimeout(recoveryReconnectTimer);
+        recoveryReconnectTimer = null;
     }
 
     const badgeEl = $id('active-stream-badge');
@@ -254,14 +279,14 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
             let hlsMediaRetries = 0;
 
             hlsInstance = new Hls({
-                maxBufferLength: 900,
-                maxMaxBufferLength: 1080,
-                backBufferLength: 60,
-                maxBufferSize: (isMobileDevice ? 250 : 750) * 1024 * 1024,
+                maxBufferLength: isMobileDevice ? 120 : 300,
+                maxMaxBufferLength: isMobileDevice ? 180 : 600,
+                backBufferLength: isMobileDevice ? 30 : 60,
+                maxBufferSize: (isMobileDevice ? 80 : 300) * 1024 * 1024,
                 maxBufferHole: 0.5,
                 highBufferWatchdogPeriod: 2,
                 enableWorker: true,
-                startFragPrefetch: true
+                startFragPrefetch: !isMobileDevice
             });
             const localHls = hlsInstance;
             localHls.loadSource(hlsUrl);
@@ -309,7 +334,7 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
                     hlsReconnectTimer = setTimeout(() => {
                         hlsReconnectTimer = null;
                         if (currentActiveMode === 'hls') {
-                            initVideoStream(getEffectiveCurrentTime(), video ? !video.paused : false);
+                            initVideoStream(getEffectiveCurrentTime(), userIntendedPlay || (video ? !video.paused : false));
                         }
                     }, 1800);
                 }
@@ -328,7 +353,7 @@ function initVideoStream(startOffsetSec = 0, shouldPlay = true) {
         streamTimeOffset = 0;
         video.src = directUrl;
         video.load();
-        if (startOffsetSec > 1) {
+        if (startOffsetSec > 0.2) {
             pendingInitialSeek = startOffsetSec;
         }
         startOrKeepPaused();
@@ -368,9 +393,12 @@ function syncStreamModeButtons(activeMode) {
 function tryAutoplayOrShowOverlay() {
     if (!video) return;
     const overlay = $id('tap-to-play-overlay');
+    resumeAudioContextIfNeeded();
     const playPromise = video.play();
     if (playPromise !== undefined) {
         playPromise.then(() => {
+            userIntendedPlay = true;
+            explicitUserPause = false;
             if (overlay) overlay.classList.add('hidden');
         }).catch(() => {
             if (video && video.paused && overlay) {
@@ -384,6 +412,10 @@ function startMobilePlayback() {
     if (!video) return;
     const overlay = $id('tap-to-play-overlay');
     if (overlay) overlay.classList.add('hidden');
+    userIntendedPlay = true;
+    explicitUserPause = false;
+    recoveryAttempts = 0;
+    resumeAudioContextIfNeeded();
     video.play().catch(() => {
         showPlayerNotice('กำลังโหลดสตรีม...');
     });
@@ -463,15 +495,63 @@ function setupPlayerEvents() {
             try { video.currentTime = target; } catch (e) {}
         }
         applyResumeTime();
+        updateMediaSessionPosition(true);
     });
 
     video.addEventListener('playing', () => {
         const overlay = $id('tap-to-play-overlay');
         if (overlay) overlay.classList.add('hidden');
+        stallWaitingSinceMs = 0;
+        lastProgressTime = video.currentTime || 0;
+        lastProgressWallMs = Date.now();
+        resumeAudioContextIfNeeded();
+        requestWakeLock();
+        updateMediaSessionState('playing');
+        updateMediaSessionPosition(true);
+    });
+
+    video.addEventListener('canplay', () => {
+        stallWaitingSinceMs = 0;
+    });
+
+    video.addEventListener('waiting', () => {
+        abortActivePreloader(6000);
+        if (userIntendedPlay && !video.paused && !video.ended && !stallWaitingSinceMs) {
+            stallWaitingSinceMs = Date.now();
+        }
+    });
+
+    video.addEventListener('stalled', () => {
+        abortActivePreloader(6000);
+        if (userIntendedPlay && !video.paused && !video.ended && !stallWaitingSinceMs) {
+            stallWaitingSinceMs = Date.now();
+        }
+    });
+
+    video.addEventListener('seeking', () => {
+        abortActivePreloader(3000);
+        stallWaitingSinceMs = 0;
+        lastProgressWallMs = Date.now();
+    });
+
+    video.addEventListener('seeked', () => {
+        stallWaitingSinceMs = 0;
+        lastProgressTime = video.currentTime || 0;
+        lastProgressWallMs = Date.now();
+        recoveryAttempts = 0;
+        updateMediaSessionPosition(true);
     });
 
     video.addEventListener('error', () => {
         console.warn('Video element error:', video.error);
+        abortActivePreloader(8000);
+
+        // Attempt clean reconnect on transient network error (MEDIA_ERR_NETWORK = 2)
+        if (video.error && video.error.code === 2 && userIntendedPlay && recoveryAttempts < MAX_RECOVERY_ATTEMPTS) {
+            scheduleStreamReconnect('เครือข่ายสะดุด กำลังเชื่อมต่อสตรีมใหม่...');
+            return;
+        }
+
         let userPref = null;
         try { userPref = localStorage.getItem('preferred_stream_mode'); } catch (e) {}
 
@@ -489,7 +569,7 @@ function setupPlayerEvents() {
             showPlayerNotice('ไฟล์นี้ไม่รองรับสตรีมตรง กำลังเล่นผ่าน HLS ชั่วคราว...');
             currentActiveMode = 'hls';
             syncStreamModeButtons('hls');
-            initVideoStream(cur);
+            initVideoStream(cur, userIntendedPlay || true);
         } else {
             const overlay = $id('tap-to-play-overlay');
             if (overlay) overlay.classList.remove('hidden');
@@ -497,11 +577,21 @@ function setupPlayerEvents() {
     });
 
     video.addEventListener('timeupdate', () => {
-        if (!video.paused && video.currentTime > 0) {
+        const rawCur = video.currentTime || 0;
+        if (!video.paused && rawCur > 0) {
             const overlay = $id('tap-to-play-overlay');
             if (overlay && !overlay.classList.contains('hidden')) {
                 overlay.classList.add('hidden');
             }
+            if (Math.abs(rawCur - lastProgressTime) >= 0.05) {
+                lastProgressTime = rawCur;
+                lastProgressWallMs = Date.now();
+                stallWaitingSinceMs = 0;
+                if (recoveryAttempts > 0 && (Date.now() - lastRecoveryMs) > 5000) {
+                    recoveryAttempts = 0;
+                }
+            }
+            updateMediaSessionPosition(false);
         }
         const cur = getEffectiveCurrentTime();
         if (loopA !== null && loopB !== null && cur >= loopB) {
@@ -516,6 +606,14 @@ function setupPlayerEvents() {
     video.addEventListener('play', () => {
         const overlay = $id('tap-to-play-overlay');
         if (overlay) overlay.classList.add('hidden');
+        userIntendedPlay = true;
+        explicitUserPause = false;
+        stallWaitingSinceMs = 0;
+        lastProgressTime = video.currentTime || 0;
+        lastProgressWallMs = Date.now();
+        resumeAudioContextIfNeeded();
+        requestWakeLock();
+        updateMediaSessionState('playing');
         if (!saveProgressInterval) {
             saveProgressInterval = setInterval(saveWatchProgress, 5000);
         }
@@ -527,25 +625,47 @@ function setupPlayerEvents() {
             clearInterval(saveProgressInterval);
             saveProgressInterval = null;
         }
+        abortActivePreloader(1500);
+        releaseWakeLock();
+        updateMediaSessionState('paused');
+
+        if (explicitUserPause || video.ended) {
+            userIntendedPlay = false;
+            explicitUserPause = false;
+            return;
+        }
+
+        // If browser transiently paused during Galaxy Z Fold 7 fold/unfold resize while user intended play
+        if (userIntendedPlay && !document.hidden && (Date.now() - lastViewportChangeMs) < 2200) {
+            scheduleFoldAutoResume(260);
+        }
     });
 
     video.addEventListener('ended', () => {
+        userIntendedPlay = false;
+        explicitUserPause = false;
+        stallWaitingSinceMs = 0;
         saveWatchProgress();
         if (saveProgressInterval) {
             clearInterval(saveProgressInterval);
             saveProgressInterval = null;
         }
+        abortActivePreloader(0);
+        releaseWakeLock();
+        updateMediaSessionState('none');
         triggerAutoPlayNextCountdown();
     });
 
     window.addEventListener('pagehide', () => {
         if (saveProgressInterval) clearInterval(saveProgressInterval);
         if (bufferMonitorInterval) clearInterval(bufferMonitorInterval);
+        if (watchdogInterval) clearInterval(watchdogInterval);
         if (hlsReconnectTimer) clearTimeout(hlsReconnectTimer);
+        if (recoveryReconnectTimer) clearTimeout(recoveryReconnectTimer);
+        if (viewportResumeTimer) clearTimeout(viewportResumeTimer);
         if (subtitleInitTimer) clearTimeout(subtitleInitTimer);
-        if (activePreloadAbort) {
-            try { activePreloadAbort.abort(); } catch (e) {}
-        }
+        abortActivePreloader(0);
+        releaseWakeLock();
         if (movieId && video) {
             const dur = getEffectiveDuration();
             const cur = getEffectiveCurrentTime();
@@ -563,6 +683,155 @@ function setupPlayerEvents() {
             } catch (e) {}
         }
     });
+}
+
+// ==================== SCREEN WAKE LOCK, AUDIO RESUME & STALL / FOLD 7 WATCHDOG ====================
+
+function resumeAudioContextIfNeeded() {
+    if (audioCtx && (audioCtx.state === 'suspended' || audioCtx.state === 'interrupted')) {
+        audioCtx.resume().catch(() => {});
+    }
+}
+
+async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || document.hidden || !video || video.paused || video.ended) return;
+    if (wakeLockSentinel && !wakeLockSentinel.released) return;
+    try {
+        wakeLockSentinel = await navigator.wakeLock.request('screen');
+        wakeLockSentinel.addEventListener('release', () => {
+            wakeLockSentinel = null;
+        });
+    } catch (e) {}
+}
+
+function releaseWakeLock() {
+    if (!wakeLockSentinel) return;
+    const sentinel = wakeLockSentinel;
+    wakeLockSentinel = null;
+    try {
+        sentinel.release().catch(() => {});
+    } catch (e) {}
+}
+
+function scheduleFoldAutoResume(delayMs = 260) {
+    if (viewportResumeTimer) clearTimeout(viewportResumeTimer);
+    viewportResumeTimer = setTimeout(() => {
+        viewportResumeTimer = null;
+        if (!video || document.hidden || !userIntendedPlay || explicitUserPause || video.ended) return;
+        resumeAudioContextIfNeeded();
+        if (video.paused) {
+            video.play().then(() => {
+                requestWakeLock();
+            }).catch(() => {});
+        }
+    }, delayMs);
+}
+
+function scheduleStreamReconnect(noticeMsg) {
+    if (!video || !movieId || recoveryReconnectTimer) return;
+    recoveryAttempts += 1;
+    lastRecoveryMs = Date.now();
+    const backoffMs = Math.min(12000, Math.round(1200 * Math.pow(1.6, Math.max(0, recoveryAttempts - 1))));
+    const exactTime = getEffectiveCurrentTime();
+    abortActivePreloader(backoffMs + 5000);
+    if (noticeMsg) showPlayerNotice(noticeMsg);
+
+    recoveryReconnectTimer = setTimeout(() => {
+        recoveryReconnectTimer = null;
+        if (!video || !movieId || !userIntendedPlay || video.ended || document.hidden) return;
+        stallWaitingSinceMs = 0;
+        lastProgressWallMs = Date.now();
+        initVideoStream(exactTime, true);
+    }, backoffMs);
+}
+
+function initPlaybackWatchdog() {
+    if (!video) return;
+
+    const handleViewportTransition = () => {
+        lastViewportChangeMs = Date.now();
+        renderBufferedBar();
+        if (!document.hidden && userIntendedPlay && !explicitUserPause && video && !video.ended) {
+            resumeAudioContextIfNeeded();
+            if (video.paused) {
+                scheduleFoldAutoResume(280);
+            }
+        }
+    };
+
+    window.addEventListener('resize', handleViewportTransition, { passive: true });
+    window.addEventListener('orientationchange', handleViewportTransition, { passive: true });
+    if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', handleViewportTransition, { passive: true });
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            abortActivePreloader(2000);
+            releaseWakeLock();
+            return;
+        }
+        lastViewportChangeMs = Date.now();
+        resumeAudioContextIfNeeded();
+        if (userIntendedPlay && !explicitUserPause && video && !video.ended) {
+            if (video.paused) {
+                scheduleFoldAutoResume(250);
+            } else {
+                requestWakeLock();
+            }
+        }
+    });
+
+    if (watchdogInterval) clearInterval(watchdogInterval);
+    watchdogInterval = setInterval(() => {
+        if (!video || !movieId || document.hidden || isScrubbing) return;
+        if (!userIntendedPlay || video.paused || video.ended) return;
+
+        const now = Date.now();
+        const curRaw = video.currentTime || 0;
+        const waitingTooLong = stallWaitingSinceMs > 0 && (now - stallWaitingSinceMs) > 5000;
+        const frozenTooLong = lastProgressWallMs > 0 && (now - lastProgressWallMs) > 6000 && Math.abs(curRaw - lastProgressTime) < 0.05;
+
+        if (!waitingTooLong && !frozenTooLong) return;
+
+        const minGap = Math.min(20000, Math.round(3500 * Math.pow(1.6, Math.max(0, recoveryAttempts - 1))));
+        if (lastRecoveryMs > 0 && (now - lastRecoveryMs) < minGap) return;
+
+        if (recoveryAttempts >= MAX_RECOVERY_ATTEMPTS) {
+            if ((now - lastRecoveryMs) < minGap + 3000) {
+                showPlayerNotice('เครือข่ายช้าหรือขาดการเชื่อมต่อ — แตะเล่นเพื่อลองใหม่');
+                lastRecoveryMs = now + 60000;
+            }
+            return;
+        }
+
+        abortActivePreloader(8000);
+        resumeAudioContextIfNeeded();
+
+        // Attempt 1: Gentle seek nudge (+0.05s) without reloading the stream
+        if (recoveryAttempts === 0) {
+            recoveryAttempts = 1;
+            lastRecoveryMs = now;
+            stallWaitingSinceMs = now;
+            lastProgressWallMs = now;
+            const dur = getEffectiveDuration();
+            try {
+                if (currentActiveMode === 'hls' && hlsInstance) {
+                    hlsInstance.startLoad();
+                }
+                if (video.readyState >= 1) {
+                    const nudgeTarget = dur > 1 ? Math.min(dur - 0.5, curRaw + 0.05) : (curRaw + 0.05);
+                    video.currentTime = nudgeTarget;
+                }
+                video.play().catch(() => {});
+            } catch (e) {}
+            showPlayerNotice('กำลังกู้คืนการเล่นอัตโนมัติ...');
+            return;
+        }
+
+        // Attempt 2+: Clean source reconnect at exact currentTime with exponential backoff
+        scheduleStreamReconnect(`กำลังเชื่อมต่อสตรีมใหม่ (${recoveryAttempts + 1}/${MAX_RECOVERY_ATTEMPTS})...`);
+    }, 1500);
 }
 
 function checkAndShowResumeBanner() {
@@ -588,6 +857,9 @@ function confirmResumePlayback() {
     if (banner) banner.style.display = 'none';
     if (!isNaN(savedTime) && savedTime > 0) {
         resumeApplied = true;
+        userIntendedPlay = true;
+        explicitUserPause = false;
+        resumeAudioContextIfNeeded();
         seekToTime(savedTime);
         video.play().catch(() => {});
         showPlayerNotice(`กำลังเล่นต่อจาก ${formatSeconds(savedTime)}`);
@@ -598,6 +870,9 @@ function dismissResumeBanner() {
     const banner = $id('resume-banner');
     if (banner) banner.style.display = 'none';
     resumeApplied = true;
+    userIntendedPlay = true;
+    explicitUserPause = false;
+    resumeAudioContextIfNeeded();
     seekToTime(0);
     if (video) video.play().catch(() => {});
 }
@@ -610,6 +885,9 @@ function applyResumeTime() {
 
 const BUFFER_TARGET_SEC = 900; // Target: 15 minutes (900s) lookahead buffer
 let activePreloadAbort = null;
+let preloaderChainTimer = null;
+let preloaderYieldUntilMs = 0;
+let preloaderBackoffMs = 1500;
 let lastPreloadOffset = -1;
 let nextPreloadByte = -1;
 let isPreloading = false;
@@ -617,6 +895,21 @@ let detectedFileSizeBytes = 0;
 const preloadedBuckets = new Set();
 let preloadedTimeRanges = [];
 let lastBufferedBarHtml = '';
+
+function abortActivePreloader(yieldMs = 0) {
+    if (preloaderChainTimer) {
+        clearTimeout(preloaderChainTimer);
+        preloaderChainTimer = null;
+    }
+    if (activePreloadAbort) {
+        try { activePreloadAbort.abort(); } catch (e) {}
+        activePreloadAbort = null;
+    }
+    isPreloading = false;
+    if (yieldMs > 0) {
+        preloaderYieldUntilMs = Math.max(preloaderYieldUntilMs, Date.now() + yieldMs);
+    }
+}
 
 function mergeTimeSegments(list, gap = 0.8) {
     if (!list.length) return [];
@@ -798,8 +1091,23 @@ function initVideoBufferMonitor() {
         }
     }
 
+    const isMobilePreload = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
     async function triggerActivePreloader() {
-        if (document.hidden || currentActiveMode !== 'direct' || !video || !movieId || video.ended || video.readyState < 1) {
+        // Never compete with <video> while hidden, non-direct, paused, ended, seeking, buffering (readyState < 3), or yielding
+        if (
+            document.hidden ||
+            currentActiveMode !== 'direct' ||
+            !video ||
+            !movieId ||
+            video.paused ||
+            video.ended ||
+            video.seeking ||
+            video.readyState < 3 ||
+            isScrubbing ||
+            isPreloading ||
+            Date.now() < preloaderYieldUntilMs
+        ) {
             return;
         }
 
@@ -807,11 +1115,12 @@ function initVideoBufferMonitor() {
         const cur = video.currentTime || 0;
         if (dur <= 0) return;
 
+        // Require healthy native <video> buffer ahead (>= 15s) before gentle background preloading
         const nativeAhead = getBufferedAheadSec();
-        if (nativeAhead < 8 && !video.paused) return;
+        if (nativeAhead < 15) return;
 
         const totalAhead = getTotalLookaheadSec();
-        if (totalAhead >= BUFFER_TARGET_SEC || cur + totalAhead >= dur - 1 || isPreloading) {
+        if (totalAhead >= BUFFER_TARGET_SEC || cur + totalAhead >= dur - 1) {
             return;
         }
 
@@ -819,7 +1128,8 @@ function initVideoBufferMonitor() {
             ? (detectedFileSizeBytes / dur)
             : (2.5 * 1024 * 1024);
 
-        const chunkBytes = 8 * 1024 * 1024;
+        // Gentle chunk size (4MB mobile / 6MB desktop) to avoid saturating Android Chrome's 6-connection pool
+        const chunkBytes = (isMobilePreload ? 4 : 6) * 1024 * 1024;
         let startByte;
         if (nextPreloadByte >= 0) {
             startByte = nextPreloadByte;
@@ -844,6 +1154,10 @@ function initVideoBufferMonitor() {
         preloadedBuckets.add(bucketKey);
         isPreloading = true;
 
+        if (preloaderChainTimer) {
+            clearTimeout(preloaderChainTimer);
+            preloaderChainTimer = null;
+        }
         if (activePreloadAbort) {
             try { activePreloadAbort.abort(); } catch (e) {}
         }
@@ -856,6 +1170,7 @@ function initVideoBufferMonitor() {
             const res = await fetch(`/stream/${encodeURIComponent(reqMovieId)}`, {
                 headers: { Range: `bytes=${startByte}-${endByte}` },
                 cache: 'force-cache',
+                priority: 'low',
                 signal: reqController.signal
             });
 
@@ -863,6 +1178,8 @@ function initVideoBufferMonitor() {
             if (res.status !== 206) {
                 reqController.abort();
                 preloadedBuckets.delete(bucketKey);
+                preloaderBackoffMs = Math.min(30000, preloaderBackoffMs * 2);
+                preloaderYieldUntilMs = Math.max(preloaderYieldUntilMs, Date.now() + preloaderBackoffMs);
                 return;
             }
 
@@ -876,6 +1193,9 @@ function initVideoBufferMonitor() {
             if (reqController.signal.aborted || reqMovieId !== movieId || currentActiveMode !== 'direct') {
                 return;
             }
+
+            // Successful sequential fetch: reset backoff
+            preloaderBackoffMs = 1500;
 
             const elapsed = (performance.now() - tStart) / 1000;
             if (elapsed > 0.02 && buf.byteLength > 0 && speedBadge) {
@@ -896,17 +1216,31 @@ function initVideoBufferMonitor() {
             renderBufferedBar();
             updateBufferStatus();
 
-            if ((segEndSec - (video.currentTime || 0)) < BUFFER_TARGET_SEC && segEndSec < dur - 1) {
-                setTimeout(() => {
+            // Pace next sequential chunk gently so <video> always has priority
+            const paceDelayMs = isMobilePreload ? 1200 : 500;
+            if (
+                !video.paused &&
+                video.readyState >= 3 &&
+                !video.seeking &&
+                (segEndSec - (video.currentTime || 0)) < BUFFER_TARGET_SEC &&
+                segEndSec < dur - 1
+            ) {
+                preloaderChainTimer = setTimeout(() => {
+                    preloaderChainTimer = null;
                     if (!isPreloading && reqMovieId === movieId && currentActiveMode === 'direct') {
                         triggerActivePreloader();
                     }
-                }, 140);
+                }, paceDelayMs);
             }
         } catch (e) {
             preloadedBuckets.delete(bucketKey);
+            if (!reqController.signal.aborted) {
+                preloaderBackoffMs = Math.min(30000, preloaderBackoffMs * 2);
+                preloaderYieldUntilMs = Math.max(preloaderYieldUntilMs, Date.now() + preloaderBackoffMs);
+            }
         } finally {
             if (activePreloadAbort === reqController) {
+                activePreloadAbort = null;
                 isPreloading = false;
             }
             renderBufferedBar();
@@ -918,7 +1252,7 @@ function initVideoBufferMonitor() {
         renderBufferedBar();
         updateBufferStatus();
         triggerActivePreloader();
-    }, 900);
+    }, 1500);
 }
 
 // ==================== JAV METADATA FETCHER ====================
@@ -996,6 +1330,9 @@ function seekRelative(seconds) {
 
 function seekToExact(sec) {
     if (!video) return;
+    userIntendedPlay = true;
+    explicitUserPause = false;
+    resumeAudioContextIfNeeded();
     seekToTime(sec);
     video.play().catch(() => {});
     showPlayerNotice(`ข้ามไปที่ ${formatSeconds(sec)}`);
@@ -1006,6 +1343,7 @@ function setPlaybackSpeed(rate) {
     const parsed = parseFloat(rate);
     if (isNaN(parsed) || parsed <= 0) return;
     video.playbackRate = parsed;
+    updateMediaSessionPosition(true);
     updateProDeckSummary();
     showPlayerNotice(`ความเร็วการเล่น ${parsed}x`);
 }
@@ -1015,6 +1353,12 @@ function setAudioBoost(multiplier) {
     const gainVal = parseFloat(multiplier);
     if (isNaN(gainVal) || gainVal < 0 || gainVal > 4) return;
     try {
+        // Lazy Web Audio attachment: NEVER hijack <video> native audio pipeline at default <= 1.0x
+        if (!audioCtx && gainVal <= 1.0) {
+            updateProDeckSummary();
+            showPlayerNotice(`ระดับขยายเสียง ${Math.round(gainVal * 100)}% (ปกติ)`);
+            return;
+        }
         if (!audioCtx) {
             const AudioContextClass = window.AudioContext || window.webkitAudioContext;
             if (!AudioContextClass) throw new Error('Web Audio API unsupported');
@@ -1024,10 +1368,10 @@ function setAudioBoost(multiplier) {
             source.connect(gainNode);
             gainNode.connect(audioCtx.destination);
         }
-        if (audioCtx.state === 'suspended') {
-            audioCtx.resume();
+        resumeAudioContextIfNeeded();
+        if (gainNode) {
+            gainNode.gain.value = gainVal;
         }
-        gainNode.gain.value = gainVal;
         updateProDeckSummary();
         showPlayerNotice(`ระดับขยายเสียง ${Math.round(gainVal * 100)}%`);
     } catch (e) {
@@ -1539,6 +1883,30 @@ function triggerAutoPlayNextCountdown() {
     }, 1000);
 }
 
+function updateMediaSessionState(state) {
+    if (!('mediaSession' in navigator)) return;
+    try {
+        navigator.mediaSession.playbackState = state;
+    } catch (e) {}
+}
+
+function updateMediaSessionPosition(force = false) {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function' || !video) return;
+    const now = Date.now();
+    if (!force && (now - lastMediaSessionPosUpdateMs) < 5000) return;
+    const dur = getEffectiveDuration();
+    const pos = getEffectiveCurrentTime();
+    if (!isFinite(dur) || dur <= 0 || !isFinite(pos) || pos < 0) return;
+    lastMediaSessionPosUpdateMs = now;
+    try {
+        navigator.mediaSession.setPositionState({
+            duration: dur,
+            playbackRate: video.playbackRate || 1,
+            position: Math.min(dur, Math.max(0, pos))
+        });
+    } catch (e) {}
+}
+
 function initMediaSession() {
     if (!('mediaSession' in navigator) || !video) return;
     const title = video.dataset.title || 'JAV Studio Player';
@@ -1554,8 +1922,18 @@ function initMediaSession() {
                 { src: `/poster/${encodeURIComponent(movieId)}`, sizes: '512x512', type: 'image/jpeg' }
             ]
         });
-        navigator.mediaSession.setActionHandler('play', () => video.play().catch(() => {}));
-        navigator.mediaSession.setActionHandler('pause', () => video.pause());
+        navigator.mediaSession.setActionHandler('play', () => {
+            userIntendedPlay = true;
+            explicitUserPause = false;
+            recoveryAttempts = 0;
+            resumeAudioContextIfNeeded();
+            video.play().catch(() => {});
+        });
+        navigator.mediaSession.setActionHandler('pause', () => {
+            explicitUserPause = true;
+            userIntendedPlay = false;
+            video.pause();
+        });
         navigator.mediaSession.setActionHandler('seekbackward', () => seekRelative(-10));
         navigator.mediaSession.setActionHandler('seekforward', () => seekRelative(10));
         navigator.mediaSession.setActionHandler('seekto', (details) => {
@@ -1740,6 +2118,7 @@ function initYouTubePlayerControls() {
     let lastTouchEndMs = 0;
     let touchStartX = 0;
     let touchStartY = 0;
+    let touchMovedBeyondThreshold = false;
     let lastTapTime = 0;
     let lastTapZone = null;
     let singleTapTimer = null;
@@ -1779,35 +2158,59 @@ function initYouTubePlayerControls() {
     }
 
     video.addEventListener('touchstart', (e) => {
-        if (e.touches && e.touches.length === 1) {
-            touchStartX = e.touches[0].clientX;
-            touchStartY = e.touches[0].clientY;
+        if (!e.touches || e.touches.length !== 1) {
+            touchMovedBeyondThreshold = true;
+            clearTimeout(singleTapTimer);
+            singleTapTimer = null;
+            return;
         }
+        touchMovedBeyondThreshold = false;
+        touchStartX = e.touches[0].clientX;
+        touchStartY = e.touches[0].clientY;
     }, { passive: true });
 
     video.addEventListener('touchmove', (e) => {
-        if (!e.touches || e.touches.length !== 1) return;
+        if (!e.touches || e.touches.length !== 1) {
+            touchMovedBeyondThreshold = true;
+            clearTimeout(singleTapTimer);
+            singleTapTimer = null;
+            return;
+        }
         const dx = Math.abs(e.touches[0].clientX - touchStartX);
         const dy = Math.abs(e.touches[0].clientY - touchStartY);
-        if (dx > 16 || dy > 16) {
+        if (dx > 12 || dy > 12 || isVerticalSwiping || isScrubbing) {
+            touchMovedBeyondThreshold = true;
             clearTimeout(singleTapTimer);
             singleTapTimer = null;
         }
     }, { passive: true });
 
+    video.addEventListener('touchcancel', () => {
+        touchMovedBeyondThreshold = true;
+        clearTimeout(singleTapTimer);
+        singleTapTimer = null;
+    }, { passive: true });
+
     video.addEventListener('touchend', (e) => {
         if (!e.changedTouches || e.changedTouches.length !== 1) return;
-        const t = e.changedTouches[0];
-        if (Math.abs(t.clientX - touchStartX) > 16 || Math.abs(t.clientY - touchStartY) > 16) {
+        const now = Date.now();
+        lastTouchEndMs = now;
+
+        // Never treat a vertical swipe, scrub, multi-touch, or drag gesture as a tap
+        if (touchMovedBeyondThreshold || isVerticalSwiping || isScrubbing || (now - lastSwipeEndMs) < 350) {
+            touchMovedBeyondThreshold = false;
             return;
         }
-        lastTouchEndMs = Date.now();
+
+        const t = e.changedTouches[0];
+        if (Math.abs(t.clientX - touchStartX) > 12 || Math.abs(t.clientY - touchStartY) > 12) {
+            return;
+        }
         e.preventDefault();
 
         const rect = video.getBoundingClientRect();
         const relX = rect.width > 0 ? (t.clientX - rect.left) / rect.width : 0.5;
-        const zone = relX <= 0.36 ? 'left' : (relX >= 0.64 ? 'right' : 'center');
-        const now = Date.now();
+        const zone = relX <= 0.35 ? 'left' : (relX >= 0.65 ? 'right' : 'center');
 
         if (dtActiveDir && dtActiveDir === zone && (now - lastTapTime) <= 650) {
             clearTimeout(singleTapTimer);
@@ -1835,19 +2238,22 @@ function initYouTubePlayerControls() {
         clearTimeout(singleTapTimer);
         singleTapTimer = setTimeout(() => {
             singleTapTimer = null;
-            if (controlsWereHiddenOnTouch) {
+            if (isVerticalSwiping || isScrubbing) return;
+            // On touch devices (Fold 7 / mobile): single-tap toggles controls overlay ONLY — NEVER pauses video!
+            if (controlsWereHiddenOnTouch || stage.classList.contains('hide-controls')) {
                 controlsWereHiddenOnTouch = false;
                 resetControlsHideTimer();
-            } else if (stage.classList.contains('hide-controls')) {
-                resetControlsHideTimer();
+            } else if (!video.paused && !video.ended) {
+                clearTimeout(controlsHideTimer);
+                stage.classList.add('hide-controls');
             } else {
-                togglePlayPause();
+                resetControlsHideTimer();
             }
         }, 260);
     }, { passive: false });
 
     video.addEventListener('click', () => {
-        if (Date.now() - lastTouchEndMs < 450) return;
+        if (Date.now() - lastTouchEndMs < 650) return;
         if (controlsWereHiddenOnTouch) {
             controlsWereHiddenOnTouch = false;
             resetControlsHideTimer();
@@ -1924,7 +2330,12 @@ function initYouTubePlayerControls() {
 
     stage.addEventListener('mousemove', resetControlsHideTimer);
     stage.addEventListener('mouseenter', resetControlsHideTimer);
-    stage.addEventListener('touchstart', () => {
+    stage.addEventListener('touchstart', (e) => {
+        if (e.target && e.target.closest('.yt-controls-overlay, .yt-controls-bar, .yt-timeline-container, button, input, select, a')) {
+            controlsWereHiddenOnTouch = false;
+            resetControlsHideTimer();
+            return;
+        }
         controlsWereHiddenOnTouch = stage.classList.contains('hide-controls');
         resetControlsHideTimer();
     }, { passive: true });
@@ -2138,9 +2549,15 @@ function togglePlayPause() {
     const overlay = $id('tap-to-play-overlay');
     if (video.paused || video.ended) {
         if (overlay) overlay.classList.add('hidden');
+        userIntendedPlay = true;
+        explicitUserPause = false;
+        recoveryAttempts = 0;
+        resumeAudioContextIfNeeded();
         video.play().catch(() => {});
         showPlayerNotice('▶ เล่น');
     } else {
+        explicitUserPause = true;
+        userIntendedPlay = false;
         video.pause();
         showPlayerNotice('⏸ พัก');
     }
@@ -2309,16 +2726,20 @@ async function switchMovieVariant(newMovieId) {
     previewFrameCache.clear();
     pendingPreviewBucket = null;
 
-    if (activePreloadAbort) {
-        try { activePreloadAbort.abort(); } catch (e) {}
-        activePreloadAbort = null;
+    abortActivePreloader(0);
+    if (recoveryReconnectTimer) {
+        clearTimeout(recoveryReconnectTimer);
+        recoveryReconnectTimer = null;
     }
+    recoveryAttempts = 0;
+    stallWaitingSinceMs = 0;
     preloadedBuckets.clear();
     preloadedTimeRanges = [];
     detectedFileSizeBytes = 0;
     lastPreloadOffset = -1;
     nextPreloadByte = -1;
-    isPreloading = false;
+    preloaderBackoffMs = 1500;
+    preloaderYieldUntilMs = 0;
 
     if (video) {
         video.dataset.movieId = newMovieId;
@@ -2642,9 +3063,14 @@ function initMobileSwipeGestures() {
     }
 
     stage.addEventListener('touchstart', (e) => {
-        if (!e.touches || e.touches.length !== 1 || isScrubbing) return;
-        if (e.target && e.target.closest('.yt-controls-overlay, #tap-to-play-overlay, #autoplay-countdown-overlay')) {
+        if (!e.touches || e.touches.length !== 1 || isScrubbing) {
             activeSide = null;
+            swipeLocked = false;
+            return;
+        }
+        if (e.target && e.target.closest('.yt-controls-overlay, .yt-controls-bar, .yt-timeline-container, button, input, select, a, #tap-to-play-overlay, #autoplay-countdown-overlay, #buffer-indicator')) {
+            activeSide = null;
+            swipeLocked = false;
             return;
         }
         const rect = stage.getBoundingClientRect();
@@ -2652,7 +3078,8 @@ function initMobileSwipeGestures() {
         startY = e.touches[0].clientY;
         swipeLocked = false;
         const relX = startX - rect.left;
-        activeSide = relX < rect.width * 0.42 ? 'left' : (relX > rect.width * 0.58 ? 'right' : null);
+        // Leave comfortable 30% center zone on wide Fold 7 inner screen
+        activeSide = relX < rect.width * 0.35 ? 'left' : (relX > rect.width * 0.65 ? 'right' : null);
         startVal = activeSide === 'left' ? currentBrightness : (video.muted ? 0 : video.volume);
     }, { passive: true });
 
@@ -2661,12 +3088,13 @@ function initMobileSwipeGestures() {
         const dy = startY - e.touches[0].clientY;
         const dx = Math.abs(e.touches[0].clientX - startX);
         if (!swipeLocked) {
-            if (Math.abs(dy) < 16) return;
-            if (dx > Math.abs(dy)) {
+            if (Math.abs(dy) < 18) return;
+            if (dx * 1.35 > Math.abs(dy)) {
                 activeSide = null;
                 return;
             }
             swipeLocked = true;
+            isVerticalSwiping = true;
         }
         e.preventDefault();
 
@@ -2689,8 +3117,12 @@ function initMobileSwipeGestures() {
     }, { passive: false });
 
     const resetSwipe = () => {
+        if (isVerticalSwiping || swipeLocked) {
+            lastSwipeEndMs = Date.now();
+        }
         activeSide = null;
         swipeLocked = false;
+        isVerticalSwiping = false;
     };
     stage.addEventListener('touchend', resetSwipe, { passive: true });
     stage.addEventListener('touchcancel', resetSwipe, { passive: true });

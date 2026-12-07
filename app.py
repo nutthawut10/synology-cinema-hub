@@ -1644,7 +1644,7 @@ def stream_movie(movie_id):
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("SELECT file_path, extension FROM movies WHERE id = ?", (movie_id,))
+        cursor.execute("SELECT file_path, extension, file_size FROM movies WHERE id = ?", (movie_id,))
         row = cursor.fetchone()
     finally:
         conn.close()
@@ -1653,17 +1653,21 @@ def stream_movie(movie_id):
         return Response("Video file not found on NAS", status=404)
         
     file_path = row['file_path']
-    if not os.path.exists(file_path):
-        # Remote VPS mode: proxy-stream directly from Synology NAS WebAPI
-        return nas_manager.stream_file_webapi(file_path, range_header=request.headers.get('Range'))
-
     remux = request.args.get('remux', '0') == '1'
     start_time = request.args.get('start', '00:00:00')
     
     if remux:
         return stream_remux_mp4(file_path, start_time)
-    else:
-        return stream_video_range(file_path)
+
+    if not os.path.exists(file_path):
+        # Remote VPS mode: proxy-stream directly from Synology NAS WebAPI with capped 206 windows
+        return nas_manager.stream_file_webapi(
+            file_path,
+            range_header=request.headers.get('Range'),
+            file_size=row.get('file_size')
+        )
+
+    return stream_video_range(file_path)
 
 @app.route('/hls/<movie_id>/master.m3u8')
 def hls_playlist(movie_id):
@@ -1674,7 +1678,7 @@ def hls_playlist(movie_id):
         row = cursor.fetchone()
     finally:
         conn.close()
-    if not row or not row['file_path'] or not os.path.exists(row['file_path']):
+    if not row or not row['file_path']:
         return Response("Movie not found", status=404)
 
     start_sec = request.args.get('start', 0)
@@ -1752,7 +1756,12 @@ def download_movie(movie_id):
     if not row or not row['file_path']:
         return Response("File not found", status=404)
     if not os.path.exists(row['file_path']):
-        return nas_manager.stream_file_webapi(row['file_path'], as_attachment=True, download_name=row['file_name'])
+        return nas_manager.stream_file_webapi(
+            row['file_path'],
+            range_header=request.headers.get('Range'),
+            as_attachment=True,
+            download_name=row['file_name']
+        )
     return send_file(row['file_path'], as_attachment=True, download_name=row['file_name'])
 
 @app.route('/poster/<movie_id>')

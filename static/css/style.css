@@ -1660,12 +1660,18 @@ body.lights-off .fab-scroll-top:hover {
   margin-top: 20px;
 }
 
+.player-main-col {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .app-container.theater-expanded .player-layout {
   grid-template-columns: minmax(0, 1fr);
 }
 
 .player-sidebar {
   min-width: 0;
+  max-width: 100%;
 }
 
 /* Video Stage */
@@ -1678,16 +1684,20 @@ body.lights-off .fab-scroll-top:hover {
   overflow: hidden;
   border: 1px solid var(--border-glass);
   box-shadow: var(--shadow-lg);
+  isolation: isolate;
 }
 
 .video-stage:fullscreen,
 .video-stage:-webkit-full-screen {
-  width: 100vw;
-  height: 100vh;
-  max-height: 100vh;
-  aspect-ratio: auto;
-  border-radius: 0;
-  border: none;
+  width: 100vw !important;
+  height: 100vh !important;
+  height: 100dvh !important;
+  max-height: 100vh !important;
+  max-height: 100dvh !important;
+  margin: 0 !important;
+  aspect-ratio: auto !important;
+  border-radius: 0 !important;
+  border: none !important;
 }
 
 .video-element {
@@ -1744,10 +1754,10 @@ body.lights-off .fab-scroll-top:hover {
   position: absolute;
   top: 12px;
   left: 12px;
-  background: rgba(12, 15, 24, 0.72);
+  background: rgba(14, 18, 30, 0.72);
   backdrop-filter: var(--blur-glass);
   -webkit-backdrop-filter: var(--blur-glass);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   border-radius: var(--radius-pill);
   padding: 5px 12px;
   display: inline-flex;
@@ -1757,13 +1767,78 @@ body.lights-off .fab-scroll-top:hover {
   font-weight: 600;
   color: #f1f5f9;
   z-index: 15;
-  pointer-events: none;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
-  transition: opacity 0.25s ease;
+  pointer-events: none !important;
+  user-select: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: opacity 0.25s ease, border-color 0.25s ease, background 0.25s ease;
 }
 
 .video-stage.hide-controls .buffer-indicator-pill {
   opacity: 0;
+}
+
+/* Keep Liquid Glass status pill visible while actively buffering or recovering */
+.video-stage.hide-controls .buffer-indicator-pill:has(.buffer-dot.buffering),
+.video-stage.hide-controls .buffer-indicator-pill:has(.buffer-dot.error) {
+  opacity: 0.96;
+}
+
+.buffer-indicator-pill:has(.buffer-dot.buffering) {
+  background: rgba(20, 22, 34, 0.84);
+  border-color: rgba(255, 159, 10, 0.45);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 16px rgba(255, 159, 10, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.buffer-indicator-pill:has(.buffer-dot.error) {
+  background: rgba(30, 14, 20, 0.86);
+  border-color: rgba(255, 69, 58, 0.5);
+}
+
+/* Sleek iOS 18 Liquid Glass Buffering / Recovery Spinner Overlay */
+.video-buffering-spinner,
+.yt-buffering-spinner,
+.player-recovery-spinner {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 32;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-radius: var(--radius-pill);
+  background: rgba(14, 18, 30, 0.72);
+  backdrop-filter: var(--blur-heavy);
+  -webkit-backdrop-filter: var(--blur-heavy);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none !important;
+  user-select: none;
+}
+
+.video-stage.is-buffering::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 48px;
+  height: 48px;
+  margin: -24px 0 0 -24px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.16);
+  border-top-color: var(--accent);
+  background: rgba(12, 15, 24, 0.55);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  z-index: 32;
+  pointer-events: none !important;
+  animation: spin 0.78s linear infinite;
 }
 
 .buffer-dot {
@@ -1848,20 +1923,25 @@ body.lights-off .fab-scroll-top:hover {
   border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
-/* Double-Tap Seek Overlays */
+/* Double-Tap Seek Overlays (iOS 18 Liquid Glass) */
 .dt-seek-overlay {
   position: absolute;
   top: 0;
   bottom: 0;
   width: 40%;
-  pointer-events: none;
-  z-index: 25;
+  pointer-events: none !important;
+  user-select: none;
+  z-index: 24;
   display: flex;
   align-items: center;
   justify-content: center;
   opacity: 0;
   overflow: hidden;
   transition: opacity 0.18s ease;
+}
+
+.dt-seek-overlay * {
+  pointer-events: none !important;
 }
 
 .dt-seek-left {
@@ -1883,13 +1963,13 @@ body.lights-off .fab-scroll-top:hover {
 .dt-seek-ripple {
   position: absolute;
   inset: 0;
-  background: radial-gradient(circle, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0.08) 60%, transparent 100%);
-  transform: scale(0.85);
-  transition: transform 0.22s ease-out;
+  background: radial-gradient(circle, rgba(255, 255, 255, 0.24) 0%, rgba(255, 45, 85, 0.08) 46%, rgba(255, 255, 255, 0.04) 68%, transparent 100%);
+  transform: scale(0.84);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .dt-seek-overlay.active .dt-seek-ripple {
-  transform: scale(1.04);
+  transform: scale(1.06);
 }
 
 .dt-seek-content {
@@ -1898,7 +1978,7 @@ body.lights-off .fab-scroll-top:hover {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   color: #fff;
   text-shadow: 0 2px 10px rgba(0, 0, 0, 0.8);
 }
@@ -1924,32 +2004,43 @@ body.lights-off .fab-scroll-top:hover {
 .dt-seek-label {
   font-size: 13px;
   font-weight: 700;
-  background: rgba(12, 15, 24, 0.65);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  padding: 4px 12px;
+  background: rgba(14, 18, 30, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  padding: 5px 14px;
   border-radius: var(--radius-pill);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: var(--blur-glass);
+  -webkit-backdrop-filter: var(--blur-glass);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
-/* Mobile Vertical Swipe HUD */
+/* Mobile Vertical Swipe HUD (iOS 18 Liquid Glass) */
 .yt-swipe-hud {
   position: absolute;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
   z-index: 42;
-  background: rgba(12, 15, 24, 0.78);
-  backdrop-filter: var(--blur-glass);
-  -webkit-backdrop-filter: var(--blur-glass);
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  white-space: nowrap;
+  background: rgba(14, 18, 30, 0.76);
+  backdrop-filter: var(--blur-heavy);
+  -webkit-backdrop-filter: var(--blur-heavy);
+  border: 1px solid rgba(255, 255, 255, 0.24);
   color: #fff;
   padding: 10px 20px;
   border-radius: var(--radius-pill);
   font-size: 14px;
   font-weight: 600;
-  pointer-events: none;
-  box-shadow: var(--shadow-md);
+  letter-spacing: -0.01em;
+  pointer-events: none !important;
+  user-select: none;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+.yt-swipe-hud * {
+  pointer-events: none !important;
 }
 
 /* ==================== CUSTOM VIDEO PLAYER CONTROLS ==================== */
@@ -1992,9 +2083,14 @@ body.lights-off .fab-scroll-top:hover {
 .yt-timeline-container {
   position: relative;
   width: 100%;
-  padding: 14px 16px 6px;
+  padding: 14px 16px 8px;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
   cursor: pointer;
   pointer-events: auto;
+  touch-action: none;
+  -webkit-tap-highlight-color: transparent;
   z-index: 30;
 }
 
@@ -2003,7 +2099,21 @@ body.lights-off .fab-scroll-top:hover {
   width: 100%;
   height: 5px;
   border-radius: var(--radius-pill);
+  touch-action: none;
   transition: height 0.15s ease;
+}
+
+/* Generous invisible touch/click hitbox (>= 33px tall) around visual seek track */
+.yt-progress-bar::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -14px;
+  bottom: -14px;
+  z-index: 10;
+  cursor: pointer;
+  touch-action: none;
 }
 
 .yt-timeline-container:hover .yt-progress-bar,
@@ -3931,13 +4041,10 @@ body.lights-off .fab-scroll-top:hover {
   }
 }
 
-/* 4. Unfolded Foldables & Tablet Portrait (680px - 960px) */
+/* 4. Unfolded Foldables & Tablet Portrait (680px - 960px) — Catalog Grid */
 @media screen and (min-width: 680px) and (max-width: 960px) {
   .metrics-strip {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-  .video-stage {
-    max-height: 54vh;
   }
   .jav-meta-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -3949,21 +4056,6 @@ body.lights-off .fab-scroll-top:hover {
   .folders-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
-  }
-  .related-movies-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-/* Fold Flex Mode (Tabletop 1:1 L-Shape) */
-@media screen and (min-width: 600px) and (max-width: 960px) and (min-aspect-ratio: 10/12) and (max-aspect-ratio: 12/10) {
-  .video-stage {
-    max-height: 48vh;
-    border-radius: var(--radius-md) var(--radius-md) 0 0;
-  }
-  .variants-selector-card,
-  .player-deck-container {
-    background: rgba(16, 19, 29, 0.94);
   }
 }
 
@@ -4618,6 +4710,344 @@ body.lights-off .fab-scroll-top:hover {
   .cmd-results {
     max-height: calc(100dvh - 84px);
   }
+}
+
+/* ==========================================================================
+   10. TOUCH DEVICES & SAMSUNG GALAXY Z FOLD 7 PLAYER OPTIMIZATIONS
+   (Coarse Touch Seekbar, Unfolded 10:9 Inner, Cover <= 430px, Flex Mode)
+   ========================================================================== */
+
+/* 10a. Touch Devices (Fold 7 / Mobile / Tablet) — Effortless Seekbar & >= 44px Controls */
+@media (pointer: coarse) {
+  .yt-timeline-container {
+    min-height: 36px;
+    padding: 15px 14px 9px;
+  }
+
+  .yt-progress-bar {
+    height: 6px;
+  }
+
+  /* >= 38px invisible tap/drag hitbox around the 6px visual track */
+  .yt-progress-bar::before {
+    top: -16px;
+    bottom: -16px;
+  }
+
+  .yt-timeline-container.is-scrubbing .yt-progress-bar {
+    height: 9px;
+  }
+
+  .yt-scrubber-thumb {
+    width: 16px;
+    height: 16px;
+    right: -8px;
+    transform: translateY(-50%) scale(0.88);
+  }
+
+  .yt-timeline-container.is-scrubbing .yt-scrubber-thumb {
+    transform: translateY(-50%) scale(1.22);
+    box-shadow: 0 0 0 6px rgba(255, 45, 85, 0.24), 0 2px 12px rgba(0, 0, 0, 0.75);
+  }
+
+  .yt-preview-card {
+    bottom: 42px;
+  }
+
+  .yt-control-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .yt-volume-slider {
+    display: none !important;
+  }
+}
+
+/* 10b. Galaxy Z Fold 7 — Unfolded Inner Screen (700px - 960px, ~10:9 Near-Square) */
+@media screen and (min-width: 700px) and (max-width: 960px) {
+  body.page-player .app-container {
+    padding-left: max(18px, var(--safe-left));
+    padding-right: max(18px, var(--safe-right));
+  }
+
+  body.page-player .player-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
+    margin-top: 14px;
+  }
+
+  body.page-player .video-stage {
+    width: 100%;
+    max-height: min(62vh, 62dvh);
+    margin-inline: auto;
+    border-radius: var(--radius-lg);
+  }
+
+  body.page-player .yt-controls-bar {
+    padding: 2px 12px 10px;
+    gap: 6px;
+  }
+
+  body.page-player .yt-controls-left,
+  body.page-player .yt-controls-right {
+    gap: 4px;
+  }
+
+  body.page-player .yt-time-display {
+    font-size: 12px;
+    margin-left: 4px;
+  }
+
+  /* Keep Pro Tools crisp 2-column & single-row Quick Seek on Fold 7 Inner Screen */
+  body.page-player .deck-toggle-summary {
+    display: inline;
+  }
+
+  body.page-player .pro-deck-modern {
+    padding: 14px;
+    gap: 12px;
+  }
+
+  body.page-player .pro-tiles-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  body.page-player .pro-seek-strip {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    overflow-x: visible;
+    gap: 6px;
+    padding-bottom: 0;
+  }
+
+  body.page-player .pro-seek-strip .pro-pill-btn {
+    min-width: 0;
+    padding: 0 6px;
+    min-height: 42px;
+  }
+
+  body.page-player .pro-bottom-bar {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  body.page-player .pro-markers-wrap {
+    justify-content: flex-end;
+  }
+
+  body.page-player .player-action-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  body.page-player .player-action-btns .btn {
+    width: auto;
+    padding: 0 14px;
+    min-height: 42px;
+  }
+
+  /* Clean 2-column Up Next Sidebar Grid on Fold 7 Unfolded */
+  body.page-player .related-movies-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}
+
+/* 10c. Galaxy Z Fold 7 — Cover Screen (<= 430px) — Full-Bleed 16:9 & >= 44px Controls */
+@media screen and (max-width: 430px) {
+  body.page-player .player-layout {
+    margin-top: 8px;
+    gap: 14px;
+  }
+
+  /* Full-bleed edge-to-edge 16:9 video stage on Cover Screen */
+  body.page-player .video-stage {
+    width: calc(100% + 24px);
+    max-width: none;
+    margin-left: -12px;
+    margin-right: -12px;
+    aspect-ratio: 16 / 9;
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+  }
+
+  body.page-player .yt-controls-gradient {
+    height: 118px;
+  }
+
+  body.page-player .yt-timeline-container {
+    min-height: 36px;
+    padding: 14px 12px 8px;
+  }
+
+  body.page-player .yt-controls-bar {
+    padding: 0 6px 8px;
+    gap: 2px;
+  }
+
+  body.page-player .yt-controls-left,
+  body.page-player .yt-controls-right {
+    gap: 2px;
+  }
+
+  body.page-player .yt-control-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  body.page-player .yt-time-display {
+    font-size: 10.5px;
+    margin-left: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Smooth Pro Tools & Variants scrolling with >= 44px touch targets */
+  body.page-player .pro-seek-strip,
+  body.page-player .variants-btn-group {
+    scroll-snap-type: x proximity;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 4px;
+  }
+
+  body.page-player .pro-seek-strip .pro-pill-btn,
+  body.page-player .variant-pill-btn {
+    min-height: 44px;
+    scroll-snap-align: start;
+  }
+
+  body.page-player .pro-select-full,
+  body.page-player .pro-segmented,
+  body.page-player .pro-seg-btn,
+  body.page-player .pro-pill-btn,
+  body.page-player .pro-marker-btn,
+  body.page-player .deck-toggle-bar {
+    min-height: 44px;
+  }
+
+  body.page-player .pro-segmented {
+    height: 44px;
+  }
+}
+
+@media screen and (max-width: 390px) {
+  body.page-player .video-stage {
+    width: calc(100% + 20px);
+    margin-left: -10px;
+    margin-right: -10px;
+  }
+
+  body.page-player .yt-controls-bar {
+    padding: 0 4px 6px;
+  }
+
+  body.page-player .yt-time-display {
+    font-size: 10px;
+  }
+}
+
+/* 10d. Galaxy Z Fold 7 — Flex Mode (Half-Folded Tabletop) */
+@media screen and (min-width: 600px) and (max-width: 960px) and (max-height: 760px) and (min-aspect-ratio: 10/11) and (max-aspect-ratio: 12/10) {
+  body.page-player .site-header {
+    position: relative;
+  }
+
+  body.page-player .player-layout {
+    margin-top: 8px;
+    gap: 12px;
+  }
+
+  body.page-player .video-stage {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    height: min(46vh, 46dvh);
+    max-height: min(46vh, 46dvh);
+    aspect-ratio: auto;
+    border-radius: var(--radius-md);
+  }
+
+  body.page-player .variants-selector-card,
+  body.page-player .player-deck-container {
+    background: rgba(16, 19, 29, 0.92);
+    border-color: var(--border-glass);
+  }
+
+  body.page-player .pro-tiles-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  body.page-player .pro-pill-btn,
+  body.page-player .pro-select-full,
+  body.page-player .pro-seg-btn,
+  body.page-player .deck-toggle-bar,
+  body.page-player .yt-control-btn {
+    min-height: 44px;
+  }
+}
+
+@media (vertical-viewport-segments: 2) {
+  body.page-player .site-header {
+    position: relative;
+  }
+
+  body.page-player .player-layout {
+    margin-top: 6px;
+    gap: 12px;
+  }
+
+  body.page-player .video-stage {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    height: 46dvh;
+    height: env(viewport-segment-height 0 0, 46dvh);
+    max-height: 46dvh;
+    max-height: env(viewport-segment-height 0 0, 46dvh);
+    aspect-ratio: auto;
+    border-radius: var(--radius-md);
+  }
+
+  body.page-player .variants-selector-card,
+  body.page-player .player-deck-container {
+    background: rgba(16, 19, 29, 0.94);
+    border-color: var(--border-glass);
+  }
+
+  body.page-player .pro-tiles-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  body.page-player .pro-pill-btn,
+  body.page-player .pro-select-full,
+  body.page-player .pro-seg-btn,
+  body.page-player .deck-toggle-bar,
+  body.page-player .yt-control-btn {
+    min-height: 44px;
+  }
+}
+
+/* Explicit Flex Mode Class Hook */
+body.page-player.flex-mode .video-stage {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  height: min(46vh, 46dvh);
+  max-height: min(46vh, 46dvh);
+  aspect-ratio: auto;
+  border-radius: var(--radius-md);
 }
 
 /* Accessibility: Reduced Motion */

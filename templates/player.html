@@ -16,7 +16,7 @@
     <link rel="stylesheet" href="/static/css/style.css?v={{ asset_v }}">
     <script src="/static/js/vendor/hls.min.js"></script>
 </head>
-<body>
+<body class="page-player">
 
     <!-- Top Sticky Header -->
     <header class="site-header">
@@ -65,7 +65,7 @@
         <div class="player-layout">
 
             <!-- Left Column: Video Stage + Pro Controls + Metadata -->
-            <div style="min-width:0;">
+            <div class="player-main-col" style="min-width:0;">
                 <!-- Resume Playback Prompt Banner -->
                 <div id="resume-banner" class="resume-prompt-banner" style="display:none;">
                     <div style="display:flex; align-items:center; gap:8px;">
@@ -151,7 +151,7 @@
                     </div>
 
                     <!-- Mobile Vertical Swipe HUD (Brightness / Volume) -->
-                    <div id="yt-swipe-hud" class="yt-swipe-hud" style="display:none;"></div>
+                    <div id="yt-swipe-hud" class="yt-swipe-hud" style="display:none;" aria-live="polite"></div>
 
                     <!-- YouTube-Style Custom Player Overlay & Timeline Scrubber -->
                     <div id="yt-player-controls" class="yt-controls-overlay">
@@ -171,7 +171,7 @@
                             </div>
 
                             <!-- The Progress Bar Track -->
-                            <div id="yt-progress-bar" class="yt-progress-bar" role="slider" aria-label="แถบเวลาวิดีโอ">
+                            <div id="yt-progress-bar" class="yt-progress-bar" role="slider" aria-label="แถบเวลาวิดีโอ" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                                 <div class="yt-progress-bg"></div>
                                 <div id="yt-buffered-ranges" class="yt-buffered-ranges"></div>
                                 <div id="yt-progress-buffered" class="yt-progress-buffered" style="width:0%;"></div>
